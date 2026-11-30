@@ -42,6 +42,10 @@ DEFAULTS: Dict[str, Any] = {
     #: can list the image models and still answer 406.  Image requests try
     #: these first (in this order), then fall back to the general pool.
     "image_accounts": [],
+    #: Account names that actually answer the seedance video ids.  Same story
+    #: as image_accounts: 27 accounts list them, only a handful answer (the
+    #: rest 404 "该模型暂未开放" / 503).  Tried first for those ids.
+    "video_accounts": [],
     "log_dir": "logs",
     "log_requests": True,
     "strip_model_prefix": True,   # accept "imodel/deepseek-v4-flash-0731"

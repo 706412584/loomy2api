@@ -427,6 +427,40 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(img["body"]["response_format"], "url")
         self.assertEqual(img["body"]["n"], 1)
 
+    def test_video_models_report_text_output(self):
+        """The upstream advertises seedance as video, but it answers with a
+        text screenplay — the catalogue must not offer a capability that does
+        not exist, and must keep the upstream claim aside."""
+        self.upstream.models_payload = {
+            "object": "list",
+            "data": [
+                {"id": "seedance-2-5", "object": "model", "type": "chat",
+                 "capabilities": {"output_modalities": ["video"]}},
+                {"id": "fake-model", "object": "model",
+                 "capabilities": {"output_modalities": ["text"]}},
+            ],
+        }
+        self.gateway.refresh_models()
+        by_id = {m["id"]: m for m in self.gateway.catalogue()}
+        seedance = by_id["seedance-2-5"]
+        self.assertEqual(seedance["capabilities"]["output_modalities"], ["text"])
+        self.assertEqual(seedance["capabilities"]["declared_output_modalities"],
+                         ["video"])
+        self.assertIn("note", seedance["capabilities"])
+        # untouched models keep their declared modalities
+        self.assertEqual(by_id["fake-model"]["capabilities"]["output_modalities"],
+                         ["text"])
+
+    def test_video_model_prefers_configured_accounts(self):
+        """A request for a video id must go to config.video_accounts first."""
+        self.cfg["video_accounts"] = ["b"]
+        self.post("/v1/chat/completions", {
+            "model": "seedance-2-5",
+            "messages": [{"role": "user", "content": "a cat"}]})
+        calls = [c for c in self.upstream.calls
+                 if c["path"].endswith("/chat/completions")]
+        self.assertEqual(calls[-1]["token"], "s2")     # b = s2
+
     def test_image_whitelist_is_tried_first(self):
         """config.image_accounts is tried before the pool: the whitelisted
         account must serve the request even though the other one is fine."""

@@ -196,7 +196,9 @@ class Gateway:
             # fan out over the whole pool again minutes later.
             self.pool._last_model_probe = time.time()
             union = result["models"]
-            data = sorted(union.values(), key=lambda m: str(m.get("id") or ""))
+            data = sorted((_annotate_declared_capabilities(m)
+                           for m in union.values()),
+                          key=lambda m: str(m.get("id") or ""))
             with self._models_lock:
                 if data:
                     self.models = data
@@ -229,7 +231,6 @@ class Gateway:
 
     def image_accounts(self) -> list:
         """Accounts named in ``config.image_accounts``, in config order.
-
         Image entitlement is an account-level whitelist the upstream never
         publishes: an account can list the image models in ``/models`` and
         still answer 406 "当前账号暂不支持图片生成".  These names are the ones
@@ -240,6 +241,25 @@ class Gateway:
             return []
         by_name = {a.name: a for a in self.pool.accounts}
         return [by_name[str(name)] for name in names if str(name) in by_name]
+
+    def video_accounts(self) -> list:
+        """Accounts named in ``config.video_accounts``, in config order.
+
+        Same story as :meth:`image_accounts`: 27 accounts list the seedance
+        ids, but only 8 actually answer them (the rest return 404 "该模型暂未
+        开放" or 503), measured 2026-11-30.
+        """
+        names = self.cfg.get("video_accounts") or []
+        if not names:
+            return []
+        by_name = {a.name: a for a in self.pool.accounts}
+        return [by_name[str(name)] for name in names if str(name) in by_name]
+
+    def preferred_accounts(self, model: str) -> list:
+        """Accounts that should be tried before the pool for ``model``."""
+        if str(model or "") in C.VIDEO_MODEL_IDS:
+            return self.video_accounts()
+        return []
 
     def note_model_substitution(self, acc, requested: str, served: str) -> None:
         """Handle the upstream answering a different model than was asked.
@@ -334,6 +354,30 @@ def _image_backend_tag(url: str) -> str:
         if _IMAGE_BACKEND_PATH_RE.match(segment.lower()):
             return segment
     return ""
+
+
+def _annotate_declared_capabilities(model: dict) -> dict:
+    """Make the catalogue tell the truth about the seedance ids.
+
+    The upstream lists them with ``output_modalities: ["video"]``, but
+    /chat/completions answers with a text screenplay — the model's own
+    reasoning says it cannot generate video (measured 2026-11-30, all three
+    ids, refunded at the text rate).  Advertising video makes clients offer a
+    capability that does not exist, so report ``text`` and keep the upstream's
+    claim in ``declared_output_modalities``.
+    """
+    model_id = str(model.get("id") or "")
+    if model_id not in C.VIDEO_MODEL_IDS:
+        return model
+    caps = dict(model.get("capabilities") or {})
+    declared = list(caps.get("output_modalities") or [])
+    if not declared or "video" not in declared:
+        return model
+    caps["declared_output_modalities"] = declared
+    caps["output_modalities"] = ["text"]
+    caps["note"] = ("上游目录声明 video，实测只返回文字脚本"
+                    " / declared video, actually answers with text")
+    return {**model, "capabilities": caps, "type": "chat"}
 
 
 def _image_model_key(value: str) -> str:
@@ -1028,9 +1072,10 @@ class Handler(BaseHTTPRequestHandler):
         pool_error = ""
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
+        queue: list = list(gw.preferred_accounts(model))
         for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
-                acc = gw.pool.acquire(exclude=tried, model=model)
+                acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only a refusal *before any upstream call* is a verdict on
@@ -1130,10 +1175,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(status or 502, data[:500].decode("utf-8", "replace"),
                                "upstream_error")
 
+    def _next_account(self, gw, model: str, tried: list, queue: list):
+        """Pop a preferred account first, else ask the pool.
+
+        ``queue`` is the ``Gateway.preferred_accounts`` list for this model
+        (e.g. the video whitelist): those accounts answer the request while
+        most of the pool returns 404/503 for the same id.
+        """
+        while queue:
+            acc = queue.pop(0)
+            if acc.name in tried or not acc.enabled or acc.in_cooldown:
+                continue
+            return acc
+        return gw.pool.acquire(exclude=tried, model=model)
+
     def _open_stream(self, req: Dict[str, Any], extra: Optional[Dict[str, str]],
                      *, log_tag: str,
                      exclude: Tuple[str, ...] = (),
                      pool_error: Optional[list] = None,
+                     prefer: Tuple[Any, ...] = (),
                      ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
         """Acquire an account and open a 200 stream, retrying other accounts.
 
@@ -1152,6 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
         gw = self.gateway
         model = req.get("model")
         tried: list = list(exclude)
+        queue: list = list(prefer)
         conn = resp = None
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
@@ -1159,7 +1220,7 @@ class Handler(BaseHTTPRequestHandler):
 
         for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
-                acc = gw.pool.acquire(exclude=tried, model=model)
+                acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only the *first* attempt says anything about the model: once
@@ -1276,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
             pool_error: list = []
             acc, conn, resp = self._open_stream(
                 body, extra, log_tag="call", exclude=tuple(failed_accounts),
-                pool_error=pool_error)
+                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)))
             if acc is None:
                 if attempt > 0:
                     # SSE headers already went out on the first attempt; a
@@ -1520,9 +1581,10 @@ class Handler(BaseHTTPRequestHandler):
         pool_error = ""
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
+        queue: list = list(gw.preferred_accounts(model))
         for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
-                acc = gw.pool.acquire(exclude=tried, model=model)
+                acc = self._next_account(gw, model, tried, queue)
             except PoolError as exc:
                 gw.log(f"[warn] {exc}")
                 # Only a refusal *before any upstream call* is a verdict on
@@ -1640,7 +1702,7 @@ class Handler(BaseHTTPRequestHandler):
             pool_error: list = []
             acc, conn, resp = self._open_stream(
                 body, None, log_tag="messages", exclude=tuple(failed_accounts),
-                pool_error=pool_error)
+                pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)))
             if acc is None:
                 if attempt > 0:
                     # the SSE response is already open; a JSON error appended

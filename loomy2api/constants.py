@@ -84,6 +84,14 @@ REQUEST_PURPOSES = (
     "skill.evolution", "skill.curator",
 )
 
+#: Model ids the upstream lists as video generators.  Measured 2026-11-30:
+#: /chat/completions answers them with a *text screenplay* ("I can't generate
+#: actual video"), billed at the text rate, and no /videos endpoint exists.
+#: Routing prefers ``config.video_accounts`` for these ids (only 8 of the 27
+#: accounts that list them can actually answer), and the catalogue reports
+#: text output while keeping the upstream's claim aside.
+VIDEO_MODEL_IDS = ("seedance-2-0", "seedance-2-0-fast", "seedance-2-5")
+
 # ---------------------------------------------------------------- models
 
 #: Fallback catalogue, used when the upstream /models call fails.
