@@ -316,17 +316,24 @@ class Gateway:
 # ------------------------------------------------------------------ handler
 
 
-#: Image URLs end with ``<userid>-<backend_model>-<32 hex>_<n>.<ext>``.
-#: The upstream never returns the served model in the body, so the filename is
-#: the only place the real backend shows up.
+#: The upstream never returns the served model in the body, so the output URL
+#: is the only place the real backend shows up.  Two shapes exist:
+#:   hy_image (COS):    …/<userid>-<backend_model>-<32 hex>_<n>.<ext>
+#:   doubao (volces):   …/<backend_model>/<hash>/Image/<id>/<hash>.<ext>
 _IMAGE_BACKEND_RE = re.compile(r"-([A-Za-z0-9_]+)-[0-9a-f]{32}_\d+\.[A-Za-z0-9]+$")
+_IMAGE_BACKEND_PATH_RE = re.compile(r"^(hy_image|doubao|seedream|qwen)[a-z0-9._-]*$")
 
 
 def _image_backend_tag(url: str) -> str:
     # the URL carries a COS signature in its query string — strip it first
     path = str(url or "").split("?", 1)[0]
     match = _IMAGE_BACKEND_RE.search(path)
-    return match.group(1) if match else ""
+    if match:
+        return match.group(1)
+    for segment in path.split("/"):
+        if _IMAGE_BACKEND_PATH_RE.match(segment.lower()):
+            return segment
+    return ""
 
 
 def _image_model_key(value: str) -> str:
