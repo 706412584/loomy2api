@@ -31,6 +31,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlparse, urlunsplit
 
 from . import constants as C
 from .crypto import rsa_encrypt
@@ -76,6 +77,18 @@ def is_credential_error(exc: BaseException) -> bool:
 IDENTITY_FIELDS = ("devid", "ua", "modelid", "version", "campus_device_id")
 
 
+def mask_proxy(proxy: str) -> str:
+    """``http://user:pass@host:3128`` → ``http://user:***@host:3128`` for display."""
+    text = str(proxy or "")
+    if not text:
+        return ""
+    u = urlparse(text)
+    if u.password:
+        netloc = u.netloc.replace(f":{u.password}@", ":***@", 1)
+        return urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment))
+    return text
+
+
 def new_identity(mode: str = "per_account", *, rng=None) -> Dict[str, Any]:
     """Build a device identity for one account.
 
@@ -113,6 +126,10 @@ class Account:
     password: str = ""
     enabled: bool = True
     persist: bool = True         # False for accounts derived from the client
+    #: Egress proxy for this account (``http://user:pass@host:port``).  Empty =
+    #: use the global ``config.proxy``.  Upstream sees one stable IP per
+    #: account instead of the host's IP shared by the whole pool.
+    proxy: str = ""
 
     session: str = ""
     userid: str = ""
@@ -268,6 +285,7 @@ class Account:
             password_verified_at=int(raw.get("passwordVerifiedAt")
                                      or raw.get("password_verified_at") or 0),
             password_repaired_at=int(raw.get("passwordRepairedAt") or 0),
+            proxy=str(raw.get("proxy") or ""),
             identity=dict(identity) if isinstance(identity, dict) else {},
             activated=(raw.get("activated") if isinstance(raw.get("activated"), bool)
                        else None),
@@ -302,6 +320,8 @@ class Account:
             out["loginid"] = self.loginid
         if self.password:
             out["password"] = self.password
+        if self.proxy:
+            out["proxy"] = self.proxy
         if self.password_set_at:
             out["passwordSetAt"] = self.password_set_at
         if self.password_verified_at:
@@ -409,6 +429,9 @@ class Account:
             # catalogue per account and silently swaps in a default otherwise.
             "models": list(self.models) if self.models is not None else None,
             "models_updated_at": self.models_updated_at,
+            # Egress proxy with credentials masked — the panel only needs to
+            # show that one is set, not its password.
+            "proxy": mask_proxy(self.proxy),
             "identity": self.identity_view(),
         }
         return out
@@ -439,7 +462,7 @@ class AccountClient:
 
     def call(self, path: str, body: Optional[dict] = None,
              *, identity: Optional[Dict[str, Any]] = None,
-             timeout: float = 30) -> Dict[str, Any]:
+             timeout: float = 30, proxy: str = "") -> Dict[str, Any]:
         body_str = json.dumps(body, ensure_ascii=False) if body else ""
         headers = build_headers(
             self.cfg.ak_id, self.cfg.ak_secret,
@@ -450,7 +473,7 @@ class AccountClient:
             status, _hdrs, data = http_request(
                 url, method="POST", headers=headers,
                 body=body_str.encode("utf-8") if body_str else None,
-                timeout=timeout, proxy=str(self.cfg.get("proxy") or ""),
+                timeout=timeout, proxy=str(proxy or self.cfg.get("proxy") or ""),
             )
         except Exception as exc:                        # noqa: BLE001
             raise AccountError(f"account service unreachable: {exc}",
@@ -488,7 +511,8 @@ class AccountClient:
     # -- login ----------------------------------------------------------
 
     def password_status(self, session: str,
-                        identity: Optional[Dict[str, Any]] = None) -> bool:
+                        identity: Optional[Dict[str, Any]] = None,
+                        proxy: str = "") -> bool:
         """True when the account already has a login password upstream.
 
         The account service exposes this as ``pwdstatus`` (1 = set).  A
@@ -498,12 +522,13 @@ class AccountClient:
         payload = self.call("/userinfo/query/getStatus",
                             {"base": self._base(identity),
                              "param": {"session": session}},
-                            identity=identity)
+                            identity=identity, proxy=proxy)
         data = payload.get("data") or {}
         return bool(int(data.get("pwdstatus") or 0))
 
     def set_password(self, session: str, new_password: str,
-                     identity: Optional[Dict[str, Any]] = None) -> None:
+                     identity: Optional[Dict[str, Any]] = None,
+                     proxy: str = "") -> None:
         """Set the account's login password using a valid session.
 
         ``POST /userinfo/update/pwd`` only needs the session — no SMS, no old
@@ -513,7 +538,7 @@ class AccountClient:
         """
         if not session:
             raise AccountError("设置密码需要有效 session", code="NO_SESSION")
-        pukey, rcode = self.get_public_key(identity)
+        pukey, rcode = self.get_public_key(identity, proxy=proxy)
         payload = self.call("/userinfo/update/pwd", {
             "base": self._base(identity),
             "param": {
@@ -521,15 +546,17 @@ class AccountClient:
                 "npwd": rsa_encrypt(pukey, new_password),
                 "rcode": rcode,
             },
-        }, identity=identity)
+        }, identity=identity, proxy=proxy)
         if str(payload.get("code") or "") != "000000":
             raise AccountError(
                 f"set password failed: {payload.get('desc') or payload}",
                 code=str(payload.get("code") or "SET_PASSWORD"))
 
-    def get_public_key(self, identity: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    def get_public_key(self, identity: Optional[Dict[str, Any]] = None,
+                       proxy: str = "") -> Tuple[str, str]:
         """→ ``(pukey_b64, rcode)``.  Zero side effects: a good first probe."""
-        payload = self.call("/login/account/getPuKey", {"base": self._base(identity)})
+        payload = self.call("/login/account/getPuKey", {"base": self._base(identity)},
+                            proxy=proxy)
         data = payload.get("data") or {}
         pukey, rcode = data.get("pukey") or "", data.get("rcode") or ""
         if not pukey:
@@ -537,9 +564,10 @@ class AccountClient:
         return pukey, rcode
 
     def login_by_password(self, loginid: str, password: str,
-                          identity: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+                          identity: Optional[Dict[str, Any]] = None,
+                          proxy: str = "") -> Dict[str, str]:
         """Full password login → ``{session, userid, phone}``."""
-        pukey, rcode = self.get_public_key(identity)
+        pukey, rcode = self.get_public_key(identity, proxy=proxy)
         encrypted = rsa_encrypt(pukey, password)
         payload = self.call("/login/account/byPwd", {
             "base": self._base(identity),
@@ -550,23 +578,25 @@ class AccountClient:
                 "type": 1,
                 "expire": C.SESSION_EXPIRE_SECONDS,
             },
-        })
+        }, proxy=proxy)
         return _extract_session(payload)
 
     def send_sms_code(self, phone: str,
-                      identity: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      identity: Optional[Dict[str, Any]] = None,
+                      proxy: str = "") -> Dict[str, Any]:
         return self.call("/login/phone/sendMsgCode", {
             "base": self._base(identity),
             "param": {"ccode": "86", "phone": phone, "expire": 300},
-        })
+        }, proxy=proxy)
 
     def login_by_sms(self, phone: str, code: str, msgid: str,
-                     identity: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+                     identity: Optional[Dict[str, Any]] = None,
+                     proxy: str = "") -> Dict[str, str]:
         payload = self.call("/login/phone/checkCode", {
             "base": self._base(identity),
             "param": {"ccode": "86", "phone": phone, "mcode": code, "msgid": msgid,
                       "expire": C.SESSION_EXPIRE_SECONDS},
-        })
+        }, proxy=proxy)
         return _extract_session(payload)
 
     def query_base_info(self, session: str,
@@ -593,7 +623,8 @@ class AccountClient:
                 f"account {account.name}: loginid/password missing",
                 code="NO_CREDENTIALS")
         identity = self.ensure_identity(account)
-        got = self.login_by_password(account.loginid, account.password, identity)
+        got = self.login_by_password(account.loginid, account.password, identity,
+                                     proxy=account.proxy)
         account.session = got["session"]
         account.userid = got.get("userid", "")
         account.obtained_at = int(time.time())

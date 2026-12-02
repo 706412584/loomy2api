@@ -435,25 +435,25 @@ class FakeAccountClient:
         return account
 
     # SMS helper used by the CLI paths
-    def send_sms_code(self, phone, identity=None):
+    def send_sms_code(self, phone, identity=None, proxy=None):
         return {"code": "000000", "data": {"msgid": "msgid-test"}}
 
-    def login_by_sms(self, phone, code, msgid, identity=None):
+    def login_by_sms(self, phone, code, msgid, identity=None, proxy=None):
         return {"session": "sms-session", "userid": "uid-sms", "phone": phone}
 
-    def login_by_password(self, loginid, password, identity=None):
+    def login_by_password(self, loginid, password, identity=None, proxy=None):
         return {"session": "pwd-session", "userid": f"uid-{loginid}", "phone": loginid}
 
-    def get_public_key(self, identity=None):
+    def get_public_key(self, identity=None, proxy=None):
         return "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDN", "rcode-test"
 
     # password upgrade (POST /userinfo/update/pwd)
-    def set_password(self, session, new_password, identity=None):
+    def set_password(self, session, new_password, identity=None, proxy=None):
         if not hasattr(self, "passwords"):
             self.passwords = []
         self.passwords.append((session, new_password))
 
-    def password_status(self, session, identity=None):
+    def password_status(self, session, identity=None, proxy=None):
         return False
 
 

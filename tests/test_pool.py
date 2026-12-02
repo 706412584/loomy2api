@@ -360,7 +360,7 @@ class TestSessionLifecycle(unittest.TestCase):
                 account.expire_at = int(time.time()) + 14 * 86400
                 return account
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 return {"session": "verified", "userid": "uid-a"}
 
         pool.client = FakeClient()
@@ -386,7 +386,7 @@ class TestSessionLifecycle(unittest.TestCase):
                 account.expire_at = int(time.time()) + 14 * 86400
                 return account
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 return {"session": "verified", "userid": "uid-a"}
 
         pool.client = FakeClient()
@@ -476,7 +476,7 @@ class TestSessionLifecycle(unittest.TestCase):
         pool = AccountPool(self.cfg)
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 raise UpstreamError("登录已失效", 401)
 
         class FakeClient:
@@ -538,13 +538,13 @@ class TestSessionLifecycle(unittest.TestCase):
                 raise AccountError("/login/account/byPwd failed: 密码错误",
                                    code="220204")
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 from loomy2api.account import AccountError
                 attempts.append(1)
                 raise AccountError("/login/account/byPwd failed: 密码错误",
                                    code="220204")
 
-            def password_status(self, session, identity=None):
+            def password_status(self, session, identity=None, proxy=None):
                 return True                # don't rotate an unknown password
 
         pool.client = FakeClient()
@@ -580,11 +580,11 @@ class TestSessionLifecycle(unittest.TestCase):
                 raise AccountError("/login/account/byPwd failed: 密码错误",
                                    code="220204")
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 assert session == "good"        # uses the live session
                 rotated.append(new_password)
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 # the new password works and hands back a fresh session
                 return {"session": "fresh", "userid": "uid-a"}
 
@@ -617,7 +617,7 @@ class TestSessionLifecycle(unittest.TestCase):
                 from loomy2api.account import AccountError
                 raise AccountError("密码错误", code="220204")
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 from loomy2api.account import AccountError
                 raise AccountError("update/pwd rejected", code="500")
 
@@ -642,7 +642,7 @@ class TestSessionLifecycle(unittest.TestCase):
                 from loomy2api.account import AccountError
                 raise AccountError("密码错误", code="220204")
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 raise AssertionError("must not rotate")
 
         pool.client = FakeClient()
@@ -672,10 +672,10 @@ class TestSessionLifecycle(unittest.TestCase):
                 from loomy2api.account import AccountError
                 raise AccountError("密码错误", code="220204")
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 rotates.append(new_password)
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 return {"session": "fresh", "userid": "u"}
 
         pool.client = FakeClient()
@@ -713,13 +713,13 @@ class TestSessionLifecycle(unittest.TestCase):
         rotated = []
 
         class FakeClient:
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 from loomy2api.account import AccountError
                 if password == "dead":
                     raise AccountError("密码错误", code="220204")
                 return {"session": "fresh", "userid": "u"}
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 rotated.append(session)
 
         pool.client = FakeClient()
@@ -789,7 +789,7 @@ class TestSessionLifecycle(unittest.TestCase):
         pool = AccountPool(self.cfg)
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 return {"balance": 5, "daily_balance": 6, "available": 11}
 
         pool.gateway = FakeGateway()
@@ -814,10 +814,10 @@ class TestSessionLifecycle(unittest.TestCase):
             def __init__(self):
                 self.passwords = []
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 self.passwords.append((session, new_password))
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 # the real client proves a new password with a login
                 return {"session": "verified", "userid": "uid-a"}
 
@@ -855,10 +855,10 @@ class TestSessionLifecycle(unittest.TestCase):
         acc = pool.get("a")
 
         class FakeClient:
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 return None                      # upstream says "成功"
 
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 from loomy2api.account import AccountError
                 raise AccountError("账号鉴权失败", code="0200103")
 
@@ -888,10 +888,10 @@ class TestSessionLifecycle(unittest.TestCase):
         rotated = []
 
         class FakeClient:
-            def login_by_password(self, loginid, password, identity=None):
+            def login_by_password(self, loginid, password, identity=None, proxy=None):
                 return {"session": "verified", "userid": "uid-a"}
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 rotated.append(new_password)
 
         pool.client = FakeClient()
@@ -912,10 +912,10 @@ class TestSessionLifecycle(unittest.TestCase):
         acc = pool.get("a")
 
         class FakeClient:
-            def password_status(self, session, identity=None):
+            def password_status(self, session, identity=None, proxy=None):
                 return True                     # upstream already has one
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 raise AssertionError("must not overwrite")
 
         pool.client = FakeClient()
@@ -944,7 +944,7 @@ class TestSessionLifecycle(unittest.TestCase):
         acc = pool.get("a")
 
         class FakeClient:
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 raise AssertionError("should not upgrade yet")
 
         pool.client = FakeClient()
@@ -979,7 +979,7 @@ class TestSessionLifecycle(unittest.TestCase):
         class FakeClient:
             passwords = []
 
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 self.passwords.append((session, new_password))
 
         client = FakeClient()
@@ -1038,7 +1038,7 @@ class TestSessionLifecycle(unittest.TestCase):
         calls = []
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 calls.append(session)
                 if len(calls) == 1:                  # first read blips
                     raise UpstreamError("登录已失效，请重新登录", 401)
@@ -1072,7 +1072,7 @@ class TestSessionLifecycle(unittest.TestCase):
         calls = []
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 calls.append(session)
                 if len(calls) == 1:
                     # exactly how upstream._check_payload raises for
@@ -1101,7 +1101,7 @@ class TestSessionLifecycle(unittest.TestCase):
         calls = []
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 calls.append(session)
                 if session == "dead":
                     raise UpstreamError("登录已失效，请重新登录", 401)
@@ -1134,7 +1134,7 @@ class TestSessionLifecycle(unittest.TestCase):
         calls = []
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 calls.append(session)
                 raise UpstreamError("登录已失效", 401)
 
@@ -1185,7 +1185,7 @@ class TestSessionLifecycle(unittest.TestCase):
         pool = AccountPool(self.cfg)
 
         class FakeGateway:
-            def quota(self, session):
+            def quota(self, session, proxy=None):
                 raise UpstreamError("nope", 401)
 
         pool.gateway = FakeGateway()
@@ -1323,7 +1323,7 @@ class TestModelEntitlements(unittest.TestCase):
         ])
 
         class FakeGateway:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 if session == "s1":
                     return {"data": [{"id": "spark-x2.6", "name": "free"}]}
                 return {"data": [{"id": "spark-x2.6"}, {"id": "GLM-5.3-Flash"}]}
@@ -1350,7 +1350,7 @@ class TestModelEntitlements(unittest.TestCase):
         pool.get("a").models = ("GLM-5.3-Flash",)
 
         class Expiring:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 # exactly the shape the fake upstream now emits
                 from loomy2api.upstream import _check_payload
                 payload = {"code": "100002", "desc": "登录已失效，请重新登录",
@@ -1373,7 +1373,7 @@ class TestModelEntitlements(unittest.TestCase):
         pool.schedule_recovery = lambda acc: recovered.append(acc.name)
 
         class Broken:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 raise RuntimeError("boom")
 
         pool.gateway = Broken()
@@ -1401,7 +1401,7 @@ class TestModelEntitlements(unittest.TestCase):
         pool.schedule_recovery = lambda acc: recovered.append(acc.name)
 
         class Expired:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 raise UpstreamError("/models HTTP 200: 登录已失效，请重新登录", 401)
 
         pool.gateway = Expired()
@@ -1419,7 +1419,7 @@ class TestModelEntitlements(unittest.TestCase):
         pool.schedule_recovery = lambda acc: self.fail("must not re-login")
 
         class Empty:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 return {"object": "list", "data": []}
 
         pool.gateway = Empty()
@@ -1567,11 +1567,11 @@ class TestModelEventLog(unittest.TestCase):
         pool.get("a").models = ("spark-x2.6", "GLM-5.3-Flash")
 
         class Cut:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 return {"data": [{"id": "spark-x2.6"}]}
 
         class Restored:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 return {"data": [{"id": "spark-x2.6"}, {"id": "GLM-5.3-Flash"}]}
 
         pool.gateway = Cut()
@@ -1597,7 +1597,7 @@ class TestModelEventLog(unittest.TestCase):
         pool.get("a").models = ("spark-x2.6",)
 
         class Split:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 return {"data": [{"id": "spark-x2.6-low"},
                                  {"id": "spark-x2.6-4b"}]}
 
@@ -1612,7 +1612,7 @@ class TestModelEventLog(unittest.TestCase):
         calls = []
 
         class Counting:
-            def models(self, session):
+            def models(self, session, proxy=None):
                 calls.append(session)
                 return {"data": [{"id": "spark-x2.6"}]}
 

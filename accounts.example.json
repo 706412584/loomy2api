@@ -13,7 +13,9 @@
       "name": "backup",
       "loginid": "13900000000",
       "password": "another-password",
-      "enabled": true
+      "enabled": true,
+      "_proxy": "Optional per-account egress proxy (http://user:pass@host:port). Empty = config.proxy.",
+      "proxy": ""
     },
     {
       "_comment": "Session-only account: no password, expires after 14 days and must be refreshed manually.",

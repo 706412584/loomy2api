@@ -809,6 +809,75 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertNotIn('"password":', json.dumps(payload))
 
 
+class ProxyEgressTestCase(unittest.TestCase):
+    """Per-account egress proxy plumbing (no network involved)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.cfg = make_config(self.dir, "http://127.0.0.1:1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_proxy_auth_header_from_credentials(self):
+        from loomy2api.httpc import proxy_auth_headers
+        headers = proxy_auth_headers("http://alice:s3cret@10.0.0.1:3128")
+        token = headers["Proxy-Authorization"].split(" ", 1)[1]
+        self.assertEqual(base64.b64decode(token).decode(), "alice:s3cret")
+        self.assertEqual(proxy_auth_headers("http://10.0.0.1:3128"), {})
+
+    def test_account_proxy_round_trips_through_accounts_file(self):
+        from loomy2api.account import Account
+        acc = Account.from_dict({"name": "a", "proxy": "http://u:p@1.2.3.4:8080"})
+        self.assertEqual(acc.proxy, "http://u:p@1.2.3.4:8080")
+        self.assertEqual(acc.to_dict()["proxy"], "http://u:p@1.2.3.4:8080")
+        # credentials are masked in the status view
+        self.assertEqual(acc.public_dict()["proxy"], "http://u:***@1.2.3.4:8080")
+
+    def test_model_call_uses_per_account_proxy(self):
+        from loomy2api import upstream as up
+        captured = {}
+        original = up.http_request
+
+        def fake(url, **kwargs):
+            captured.update(kwargs)
+            return 200, {}, b'{"data": []}'
+
+        up.http_request = fake
+        try:
+            gw = up.ModelGateway(self.cfg)
+            gw.call("sess", "chat/completions",
+                    {"model": "m", "messages": []},
+                    proxy="http://u:p@127.0.0.1:3128", method="POST")
+            self.assertEqual(captured["proxy"], "http://u:p@127.0.0.1:3128")
+            # no per-account proxy → global config (empty here = direct)
+            gw.call("sess", "chat/completions", {"model": "m", "messages": []},
+                    method="POST")
+            self.assertEqual(captured["proxy"], "")
+        finally:
+            up.http_request = original
+
+    def test_global_proxy_is_the_fallback(self):
+        from loomy2api import upstream as up
+        self.cfg["proxy"] = "http://global:8080"
+        captured = {}
+        original = up.http_request
+
+        def fake(url, **kwargs):
+            captured.update(kwargs)
+            return 200, {}, b'{"data": []}'
+
+        up.http_request = fake
+        try:
+            gw = up.ModelGateway(self.cfg)
+            gw.call("sess", "chat/completions", {"model": "m", "messages": []},
+                    method="POST")
+            self.assertEqual(captured["proxy"], "http://global:8080")
+        finally:
+            up.http_request = original
+
+
 class ServeCallbackTestCase(unittest.TestCase):
     """``serve(on_server=...)`` hands the bound server to the embedder.
 

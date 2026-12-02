@@ -261,6 +261,8 @@ class AccountPool:
                     acc.password_verified_at = 0
         if "enabled" in fields and fields["enabled"] is not None:
             acc.enabled = bool(fields["enabled"])
+        if "proxy" in fields and fields["proxy"] is not None:
+            acc.proxy = str(fields["proxy"] or "").strip()
         self.save(force=True)
         return acc
 
@@ -307,7 +309,8 @@ class AccountPool:
             raise PoolError(
                 f"账号 {acc.name} 没有手机号，密码登录无从使用；请先补充 loginid")
         new_password = password or generate_password()
-        self.client.set_password(acc.session, new_password, acc.identity or None)
+        self.client.set_password(acc.session, new_password, acc.identity or None,
+                                 proxy=acc.proxy)
         acc.password = new_password
         acc.password_set_at = int(time.time())
         acc.password_verified_at = 0
@@ -318,7 +321,7 @@ class AccountPool:
         # the account permanent — otherwise it silently fails at expiry.
         try:
             got = self.client.login_by_password(
-                acc.loginid, new_password, acc.identity or None)
+                acc.loginid, new_password, acc.identity or None, proxy=acc.proxy)
         except AccountError as exc:
             # The upstream accepted the change but rejects the new password at
             # login.  Keeping ``password_set_at`` here made the panel advertise
@@ -355,7 +358,7 @@ class AccountPool:
             return False
         try:
             got = self.client.login_by_password(
-                acc.loginid, acc.password, acc.identity or None)
+                acc.loginid, acc.password, acc.identity or None, proxy=acc.proxy)
         except Exception as exc:                         # noqa: BLE001
             acc.password_verified_at = 0
             if is_credential_error(exc):
@@ -676,7 +679,7 @@ class AccountPool:
                 # doing and return without logging in.
                 self.ensure_session(acc, force=True)
                 relogged_in = True
-                quota = self.gateway.quota(acc.session)
+                quota = self.gateway.quota(acc.session, proxy=acc.proxy)
             except UpstreamError as relogin_exc:
                 if getattr(relogin_exc, "banned", False):
                     # the session was just unusable, but a fresh login succeeds
@@ -735,7 +738,7 @@ class AccountPool:
         last: Optional[UpstreamError] = None
         for i in range(attempts + 1):
             try:
-                return self.gateway.quota(acc.session)
+                return self.gateway.quota(acc.session, proxy=acc.proxy)
             except UpstreamError as exc:
                 if not self._is_transient_read_fault(exc):
                     raise
@@ -819,7 +822,7 @@ class AccountPool:
         needs_login = force or not acc.session_valid or acc.days_left is None
         if not needs_login:
             try:
-                self.gateway.quota(acc.session)
+                self.gateway.quota(acc.session, proxy=acc.proxy)
             except UpstreamError as exc:
                 if getattr(exc, "banned", False):
                     # re-login cannot undo an upstream ban — report it plainly
@@ -1296,7 +1299,7 @@ class AccountPool:
 
         def probe(acc: Account) -> None:
             try:
-                payload = self.gateway.models(acc.session)
+                payload = self.gateway.models(acc.session, proxy=acc.proxy)
             except Exception as exc:                    # noqa: BLE001
                 # ``Gateway.models`` raises for a business envelope (a dead
                 # session answers 200 + code 100002).  Keep the previous

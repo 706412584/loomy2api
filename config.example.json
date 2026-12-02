@@ -13,7 +13,7 @@
   "access_key_secret": "",
 
   "loomy_version": "0.9.39",
-  "_proxy": "empty = direct connection (recommended for these domestic endpoints)",
+  "_proxy": "Global egress proxy; empty = direct. Per-account 'proxy' in accounts.json overrides it. Supports http://user:pass@host:port.",
   "proxy": "",
 
   "_api_keys": "empty list = the gateway needs no key. Set e.g. [\"sk-abc\"] to require Bearer/x-api-key.",

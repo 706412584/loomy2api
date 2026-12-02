@@ -864,6 +864,8 @@ class Panel:
             fields["password"] = payload["password"]
         if "enabled" in payload:
             fields["enabled"] = bool(payload["enabled"])
+        if "proxy" in payload:
+            fields["proxy"] = str(payload["proxy"] or "").strip()
         acc = self.pool.update_account(name, **fields)
         if payload.get("login") and acc.loginid and acc.password:
             try:

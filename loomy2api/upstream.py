@@ -250,6 +250,10 @@ class ModelGateway:
     def _url(self, suffix: str) -> str:
         return f"{self.base}/{suffix.lstrip('/')}"
 
+    def _egress(self, proxy: str = "") -> str:
+        """Per-account proxy when set, else the global ``config.proxy``."""
+        return str(proxy or self.cfg.get("proxy") or "")
+
     def _headers(self, session: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         return build_model_headers(session, version=str(self.cfg.get("loomy_version") or ""),
                                    extra=extra)
@@ -289,7 +293,7 @@ class ModelGateway:
 
     # -- read-only ------------------------------------------------------
 
-    def models(self, session: str) -> Dict[str, Any]:
+    def models(self, session: str, proxy: str = "") -> Dict[str, Any]:
         # A catalogue read is small and cheap, and the probe fans out across the
         # whole pool from the keeper thread.  Inheriting ``timeout`` (1200s by
         # default for chat) meant a hung upstream could stall the keeper for
@@ -297,7 +301,7 @@ class ModelGateway:
         status, _h, data = http_request(
             self._url("models"), method="GET", headers=self._headers(session),
             timeout=float(self.cfg.get("models_timeout") or 45),
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
         if status != 200:
             raise UpstreamError(f"/models HTTP {status}: "
                                 f"{data[:200].decode('utf-8', 'replace')}", status)
@@ -310,11 +314,12 @@ class ModelGateway:
         _check_payload(status, payload, data, "/models")
         return payload
 
-    def points_records(self, session: str, page_size: int = 20) -> Dict[str, Any]:
+    def points_records(self, session: str, page_size: int = 20,
+                       proxy: str = "") -> Dict[str, Any]:
         url = self._url(f"points/records?record_type=all&page_no=1&page_size={page_size}")
         status, _h, data = http_request(
             url, method="GET", headers=self._headers(session),
-            timeout=30, proxy=str(self.cfg.get("proxy") or ""))
+            timeout=30, proxy=self._egress(proxy))
         if status != 200:
             raise UpstreamError(f"/points/records HTTP {status}", status)
         payload = json.loads(data.decode("utf-8"))
@@ -325,7 +330,7 @@ class ModelGateway:
         _check_payload(status, payload, data, "/points/records")
         return payload
 
-    def quota(self, session: str) -> Dict[str, Any]:
+    def quota(self, session: str, proxy: str = "") -> Dict[str, Any]:
         """→ ``{balance, daily_balance, available, ledger_total}``.
 
         ``ledger_total`` is the lifetime ledger row count the upstream reports
@@ -341,7 +346,7 @@ class ModelGateway:
             "ledger_total": data.get("total"),
         }
 
-    def points_overview(self, session: str) -> Dict[str, Any]:
+    def points_overview(self, session: str, proxy: str = "") -> Dict[str, Any]:
         """Daily grant + invitation/onboarding state (read-only).
 
         ``POST /points/first-login`` is the *status* call here — it reports the
@@ -358,7 +363,7 @@ class ModelGateway:
             status, _h, data = http_request(
                 self._url("points/first-login"), method="POST",
                 headers=self._headers(session), body=b"{}",
-                timeout=30, proxy=str(self.cfg.get("proxy") or ""))
+                timeout=30, proxy=self._egress(proxy))
             if status != 200:
                 return {}
             payload = json.loads(data.decode("utf-8"))
@@ -369,7 +374,7 @@ class ModelGateway:
             status, _h, data = http_request(
                 self._url("points/activation"), method="GET",
                 headers=self._headers(session), timeout=20,
-                proxy=str(self.cfg.get("proxy") or ""))
+                proxy=self._egress(proxy))
             if status != 200:
                 return {}
             payload = json.loads(data.decode("utf-8"))
@@ -415,7 +420,8 @@ class ModelGateway:
                 out["applied_invitation_code"] = node.get("appliedInvitationCode")
         return out
 
-    def points_first_login(self, session: str, device_id: str) -> Dict[str, Any]:
+    def points_first_login(self, session: str, device_id: str,
+                           proxy: str = "") -> Dict[str, Any]:
         """Claim the one-time onboarding (registration) reward.
 
         Idempotent server-side: once claimed it returns ``alreadyProcessed``.
@@ -424,13 +430,13 @@ class ModelGateway:
         status, _h, data = http_request(
             self._url("points/first-login"), method="POST",
             headers=self._headers(session), body=body, timeout=30,
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
         payload = json.loads(data.decode("utf-8"))
         _check_payload(status, payload, data, "/points/first-login")
         return payload.get("data") or {}
 
     def points_activate(self, session: str, device_id: str,
-                        invite_code: str) -> Dict[str, Any]:
+                        invite_code: str, proxy: str = "") -> Dict[str, Any]:
         """Submit an invitation code (``{deviceId, inviteCode}``).
 
         This mutates account state: a code can only be applied once.
@@ -440,22 +446,23 @@ class ModelGateway:
         status, _h, data = http_request(
             self._url("points/activation"), method="POST",
             headers=self._headers(session), body=body, timeout=30,
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
         payload = json.loads(data.decode("utf-8"))
         _check_payload(status, payload, data, "/points/activation")
         return payload.get("data") or {}
 
-    def onboarding_tasks(self, session: str) -> Dict[str, Any]:
+    def onboarding_tasks(self, session: str, proxy: str = "") -> Dict[str, Any]:
         """Task list + completion state, read-only."""
         status, _h, data = http_request(
             self._url("onboarding/tasks"), method="GET",
             headers=self._headers(session), timeout=20,
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
         if status != 200:
             raise UpstreamError(f"/onboarding/tasks HTTP {status}", status)
         return json.loads(data.decode("utf-8")).get("data") or {}
 
-    def onboarding_complete(self, session: str, key: str) -> Dict[str, Any]:
+    def onboarding_complete(self, session: str, key: str,
+                            proxy: str = "") -> Dict[str, Any]:
         """Complete one onboarding task: body ``{"key": key}`` (flat).
 
         Verified live: a nested ``{"element": {"key": ...}}`` is rejected with
@@ -465,12 +472,13 @@ class ModelGateway:
         status, _h, data = http_request(
             self._url("onboarding/tasks/complete"), method="POST",
             headers=self._headers(session), body=body, timeout=30,
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
         payload = json.loads(data.decode("utf-8"))
         _check_payload(status, payload, data, "/onboarding/tasks/complete")
         return payload.get("data") or {}
 
-    def points_ledger(self, session: str, page_size: int = 50) -> Dict[str, Any]:
+    def points_ledger(self, session: str, page_size: int = 50,
+                      proxy: str = "") -> Dict[str, Any]:
         """Recent points movements, read-only."""
         payload = self.points_records(session, page_size=page_size)
         data = payload.get("data") or {}
@@ -493,7 +501,8 @@ class ModelGateway:
 
     def call(self, session: str, suffix: str, payload: Dict[str, Any],
              extra_headers: Optional[Dict[str, str]] = None,
-             method: str = "POST") -> Tuple[int, Dict[str, str], bytes]:
+             method: str = "POST",
+             proxy: str = "") -> Tuple[int, Dict[str, str], bytes]:
         chat = suffix == "chat/completions"
         if chat:
             payload = _sanitize_chat_payload(payload)
@@ -503,10 +512,11 @@ class ModelGateway:
         return http_request(
             self._url(suffix), method=method, headers=headers,
             body=body, timeout=float(self.cfg.get("timeout") or 1200),
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
 
     def stream(self, session: str, suffix: str, payload: Dict[str, Any],
-               extra_headers: Optional[Dict[str, str]] = None):
+               extra_headers: Optional[Dict[str, str]] = None,
+               proxy: str = ""):
         chat = suffix == "chat/completions"
         if chat:
             payload = _sanitize_chat_payload(payload)
@@ -517,7 +527,7 @@ class ModelGateway:
             self._url(suffix), method="POST",
             headers=headers, body=body,
             timeout=float(self.cfg.get("timeout") or 1200),
-            proxy=str(self.cfg.get("proxy") or ""))
+            proxy=self._egress(proxy))
 
 
 def extract_usage(obj: Any) -> Dict[str, Any]:

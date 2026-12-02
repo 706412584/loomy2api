@@ -397,10 +397,10 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
         self.gateway.pool.add_account("c", loginid="13900000010", session="s3")
 
         class Client(FakeAccountClient):
-            def set_password(self, session, new_password, identity=None):
+            def set_password(self, session, new_password, identity=None, proxy=None):
                 if session == "s2":
                     raise AccountError("upstream exploded", code="HTTP_500")
-                super().set_password(session, new_password, identity)
+                super().set_password(session, new_password, identity, proxy=proxy)
 
         from loomy2api.account import AccountError
         self.gateway.pool.client = Client()
