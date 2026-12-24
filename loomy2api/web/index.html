@@ -101,6 +101,15 @@
   #regBody{padding:14px 16px}
   #regBody .ops{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
   #regBody .ops button{height:36px}
+  #regDialog{max-height:calc(100vh - 44px);overflow:auto}
+  #regBody .grid{gap:8px}
+  #regBody .paywarn{margin:8px 0;padding:8px 10px}
+  #regBody details>summary{padding:4px 0}
+  .prefix-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .prefix-chips label{display:inline-flex;align-items:center;gap:3px;margin:0;
+    padding:3px 8px;border:1px solid var(--line);border-radius:16px;
+    background:var(--panel2);cursor:pointer;font-size:12px;color:var(--fg)}
+  .prefix-chips input{width:auto;height:auto;margin:0}
   #pwdDialog{background:var(--panel);border:1px solid var(--line);border-radius:12px;
     width:100%;max-width:440px;box-shadow:0 18px 60px rgba(0,0,0,.5)}
   #pwdDialog header{display:flex;align-items:center;justify-content:space-between;
@@ -451,10 +460,10 @@
   </div>
 </div>
 
-<!-- fysms 接码注册（收费操作） -->
+<!-- 接码注册（fysms / 1-sms，收费操作） -->
 <div id="regMask" onclick="if(event.target===this)closeSmsReg()">
   <div id="regDialog">
-    <header><h3>接码注册 <small>fysms</small></h3>
+    <header><h3>接码注册 <small>fysms / 1-sms</small></h3>
       <button onclick="closeSmsReg()">关闭</button></header>
     <div id="regBody"></div>
   </div>
@@ -772,6 +781,10 @@ function openAccountModal(name) {
   MODAL_ACC = name;
   $('modalTitle').innerHTML = name + '<small>' + (a.loginid_masked || '') + '</small>';
   const id = a.identity || {};
+  const modelList = Array.isArray(a.models) ? a.models : [];
+  const modelOpts = modelList.length
+    ? modelList.map(m => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('')
+    : '<option value="">（未探测到模型，请先点「获取最新模型」）</option>';
   $('modalBody').innerHTML =
     '<div class="cards" style="grid-template-columns:1fr 1fr;margin-bottom:10px">'
     + '<div class="card"><div class="k">状态</div><div class="v">' + badge(a) + '</div></div>'
@@ -808,6 +821,17 @@ function openAccountModal(name) {
         ? '<span class="mono">' + a.applied_invitation_code + '</span>'
         : '未绑定（可在下方积分区填写）')
     + '</small></div></div>'
+    + '</div>'
+    + '<div style="margin-bottom:10px;padding:10px;border:1px solid var(--line);border-radius:8px">'
+    + '<div class="row" style="gap:8px;align-items:center;justify-content:space-between;margin:0">'
+    + '<span style="font-weight:600;font-size:13px">模型连通测试（SSE 流式）</span>'
+    + '<button id="tm-refresh" style="height:28px">获取最新模型</button></div>'
+    + '<div class="row" style="gap:6px;align-items:center;margin-top:8px">'
+    + '<select id="tm-model" style="flex:1;min-width:120px"'
+    + (modelList.length ? '' : ' disabled') + '>' + modelOpts + '</select>'
+    + '<button class="primary" id="tm-test" style="height:32px"'
+    + (modelList.length ? '' : ' disabled') + '>测试连通</button></div>'
+    + '<div id="tm-result" class="hint" style="margin-top:6px"></div>'
     + '</div>'
     + (a.permanent
         ? '<div class="hint" style="color:var(--ok)">密码已验证，session 到期会自动续期（永久可用）。</div>'
@@ -861,6 +885,66 @@ function openAccountModal(name) {
     sel.value = name; POINTS_ACC = name; localStorage.setItem('loomy2api_points_acc', name);
   }
   bindReloginSms(name);
+  bindModelTest(name);
+}
+
+/** Re-probe this account's models and run an SSE streaming connectivity test. */
+function bindModelTest(name) {
+  const refresh = $('tm-refresh');
+  const btn = $('tm-test');
+  const sel = $('tm-model');
+  const out = $('tm-result');
+  if (!refresh || !btn || !sel) return;
+  refresh.onclick = async () => {
+    refresh.disabled = true;
+    const label = refresh.textContent;
+    refresh.textContent = '获取中…';
+    try {
+      const res = await api('/api/panel/accounts/refresh-models', {
+        method: 'POST', body: JSON.stringify({name})});
+      if (res.state) { LAST_STATE = res.state; render(res.state); }
+      const count = res.count ?? ((res.models || []).length);
+      openAccountModal(name);
+      modalMsg('已获取最新模型：' + count + ' 个');
+      toast('获取最新模型成功：' + count + ' 个', 'ok');
+    } catch (e) {
+      refresh.disabled = false; refresh.textContent = label;
+      modalMsg('获取最新模型失败：' + e.message, true);
+      toast('获取最新模型失败：' + e.message, 'err');
+    }
+  };
+  btn.onclick = async () => {
+    const model = sel.value;
+    if (!model) { modalMsg('请先选择模型，或点「获取最新模型」', true); return; }
+    btn.disabled = true; btn.textContent = '测试中…';
+    if (out) { out.style.color = ''; out.textContent = 'SSE 流式测试中：' + model + ' …'; }
+    try {
+      const res = await api('/api/panel/accounts/test-model', {
+        method: 'POST', body: JSON.stringify({name, model})});
+      if (res.ok) {
+        if (out) {
+          out.innerHTML = '<span style="color:var(--ok)">✓ SSE 流式正常</span>（'
+            + esc(model) + '） · 首包 '
+            + res.ttfb_ms + ' ms · 总耗时 ' + res.elapsed_ms + ' ms'
+            + (res.events ? ' · ' + res.events + ' 个事件' : '')
+            + (res.cooldown_cleared ? ' · 已解除冷却' : '')
+            + (res.sample ? '<br><span class="mono">' + esc(res.sample) + '</span>' : '');
+        }
+        toast('SSE 测试通过：' + model, 'ok');
+        if (res.cooldown_cleared) load();
+      } else {
+        if (out) out.innerHTML = '<span style="color:var(--bad)">✗ 失败</span>（'
+          + esc(model) + '） · ' + esc(res.error || '未知错误');
+        toast('SSE 测试失败：' + (res.error || model), 'err');
+      }
+    } catch (e) {
+      if (out) out.innerHTML = '<span style="color:var(--bad)">✗ 失败</span> · '
+        + esc(e.message);
+      toast('SSE 测试失败：' + e.message, 'err');
+    } finally {
+      btn.disabled = false; btn.textContent = '测试连通';
+    }
+  };
 }
 
 /** Inline SMS re-login for an account whose session is gone. */
@@ -1860,6 +1944,12 @@ async function setAllPasswords() {
 let REG_BUSY = false;
 //: fysms keyword-channel price, used for the pre-flight cost estimate.
 let REG_PRICE = 1.18;
+//: 1-sms 通用短信公开报价（来自 /api/panel/onesms/quote）。
+let REG_QUOTE = null;
+//: 只在 1-sms 渠道用的「指定开头」可选项（可多选）。
+const REG_PREFIX_PRESETS = ['13', '14', '15', '16', '17', '18', '19'];
+//: 注册进行中轮询详细日志的定时器。
+let REG_POLL = null;
 //: Accounts ticked as invitation donors (at most five).
 let REG_INVITE_SEL = new Set();
 
@@ -1918,77 +2008,181 @@ function closeSmsReg() {
   $('regMask').classList.remove('open');
 }
 
+function regChannel() {
+  const sel = $('r-channel');
+  return (sel && sel.value) || 'fysms';
+}
+
+/** Show the selected channel's fields and swap the local price estimate. */
+function applyRegChannel() {
+  const ch = regChannel();
+  const c = (LAST_STATE && LAST_STATE.config) || {};
+  const show = (id, on) => { const el = $(id); if (el) el.style.display = on ? '' : 'none'; };
+  show('r-fysms-user', ch === 'fysms');
+  show('r-fysms-pass', ch === 'fysms');
+  show('r-onesms-key', ch === 'onesms');
+  show('r-onesms-prefix', ch === 'onesms');
+  const kw = $('r-keyword');
+  if (kw && !kw.dataset.touched) {
+    kw.value = ch === 'onesms' ? (c.onesms_keyword || '讯飞') : (c.fysms_keyword || '讯飞');
+  }
+  const btn = $('r-balance');
+  if (btn) btn.textContent = ch === 'onesms' ? '查询报价（免费）' : '查询余额（免费）';
+  const warn = $('r-paywarn');
+  if (warn) {
+    const excluded = c.onesms_exclude_prefixes || ['16'];
+    warn.innerHTML = ch === 'onesms'
+      ? '⚠ 1-sms 通用短信在<b>取号时按实时售价扣费</b>（美元，以接口报价为准），'
+        + '没收到短信会提交释放，是否退费以平台为准。'
+        + '不符合号段要求的号码（默认排除 ' + excluded.join('/') + ' 开头）'
+        + '会立即释放重取，最多 8 次。'
+      : '⚠ 接码平台<b>成功取到验证码时扣费</b>（' + REG_PRICE + ' 元/个，关键词通道），'
+        + '取号后没来短信不扣费，订单会自动释放并退款。';
+  }
+}
+
+/** Checked preset prefixes + custom input → list of prefixes. */
+function regPrefixes() {
+  const out = [];
+  document.querySelectorAll('#r-prefix-chips input[data-prefix]').forEach(cb => {
+    if (cb.checked) out.push(cb.getAttribute('data-prefix'));
+  });
+  const raw = ($('r-prefix-custom') && $('r-prefix-custom').value) || '';
+  raw.split(/[\s,，\/]+/).forEach(p => {
+    p = p.trim();
+    if (p && !out.includes(p)) out.push(p);
+  });
+  return out;
+}
+
 async function openSmsReg() {
   if (!LAST_STATE) { toast('账号状态未加载', 'err'); return; }
   const c = LAST_STATE.config || {};
+  const savedPrefixes = Array.isArray(c.onesms_include_prefixes)
+    ? c.onesms_include_prefixes.map(String) : [];
+  const customPrefixes = savedPrefixes.filter(p => !REG_PREFIX_PRESETS.includes(p));
+  const chips = REG_PREFIX_PRESETS.map(p =>
+    '<label><input type="checkbox" data-prefix="' + p + '"'
+    + (savedPrefixes.includes(p) ? ' checked' : '') + '>' + p + '</label>').join('');
   $('regBody').innerHTML =
     '<div class="grid">'
-    + '<div><label>fysms 账号</label><input id="r-user" placeholder="接码平台账号" value="'
+    + '<div><label>接码渠道</label><select id="r-channel">'
+    + '<option value="fysms">fysms</option>'
+    + '<option value="onesms">1-sms（One SMS 通用短信）</option></select></div>'
+    + '<div><label>注册数量（1-20）</label><input id="r-count" type="number" min="1" max="20" value="1"></div>'
+    + '<div id="r-fysms-user"><label>fysms 账号</label><input id="r-user" placeholder="接码平台账号" value="'
     + (c.fysms_username || '').replace(/"/g, '&quot;') + '"></div>'
-    + '<div><label>fysms 密码</label><input id="r-pass" type="password" '
+    + '<div id="r-fysms-pass"><label>fysms 密码</label><input id="r-pass" type="password" '
     + 'placeholder="' + (c.fysms_password_set ? '已保存，留空使用已保存密码' : '接码平台密码') + '"></div>'
-    + '<div><label>注册数量</label><input id="r-count" type="number" min="1" max="20" value="1"></div>'
-    + '<div><label>短信标题（匹配关键词）</label><input id="r-keyword" value="'
+    + '<div id="r-onesms-key"><label>1-sms API Key</label><input id="r-key-input" type="password" '
+    + 'autocomplete="off" placeholder="'
+    + (c.onesms_api_key_set ? '已保存，留空使用已保存 API Key' : 'One SMS 控制台的 apiKey') + '"></div>'
+    + '<div><label>短信关键词（匹配短信内容）</label><input id="r-keyword" value="'
     + (c.fysms_keyword || '讯飞').replace(/"/g, '&quot;') + '"></div>'
+    + '</div>'
+    + '<div id="r-onesms-prefix" style="margin-top:10px">'
+    + '<label>只获取指定开头（可多选，不选=不限）</label>'
+    + '<div class="prefix-chips" id="r-prefix-chips">' + chips + '</div>'
+    + '<input id="r-prefix-custom" placeholder="自定义开头，逗号分隔（如 138,199）" '
+    + 'value="' + customPrefixes.join(',').replace(/"/g, '&quot;') + '" style="margin-top:6px">'
+    + '</div>'
+    + '<details id="r-adv" style="margin-top:10px"><summary>高级选项（统一密码 / 注册后任务 / 绑定邀请码）</summary>'
+    + '<div class="grid" style="margin-top:10px">'
     + '<div><label>统一登录密码（留空=每个号随机生成）</label>'
     + '<input id="r-account-pass" placeholder="至少 8 位，含字母和数字"></div>'
     + '<div><label>注册后</label>'
     + '<label class="row" style="margin:0"><input type="checkbox" id="r-checkin"> 顺手签到</label>'
     + '<label class="row" style="margin:0"><input type="checkbox" id="r-onboarding"> 跑新手任务</label></div>'
     + '</div>'
-    + '<div style="margin-top:12px">'
+    + '<div style="margin-top:10px">'
     + '<label class="row" style="margin:0 0 6px;justify-content:space-between">'
-    + '<span>顺便绑定邀请码 <small class="muted">（从已勾选账号里随机取一个码，双方各得 5000 永久积分）</small></span></label>'
+    + '<span>顺便绑定邀请码 <small class="muted">（随机取一个码，双方各得 5000 永久积分）</small></span></label>'
     + '<input id="r-invite-search" placeholder="搜索账号 / 手机号…" '
     + 'style="width:100%;margin-bottom:6px">'
-    + '<div id="r-invite-list" style="max-height:190px;overflow:auto;border:1px solid var(--border);'
+    + '<div id="r-invite-list" style="max-height:120px;overflow:auto;border:1px solid var(--border);'
     + 'border-radius:8px;padding:4px"></div>'
     + '<div class="row" style="gap:8px;align-items:center;margin-top:6px">'
     + '<span id="r-invite-count" class="muted" style="font-size:12px">已选 0/5</span>'
     + '<button id="r-invite-clear" style="height:28px">清空</button></div></div>'
-    + '<div class="row" style="gap:8px;align-items:center;margin-top:4px">'
+    + '</details>'
+    + '<div class="row" style="gap:8px;align-items:center;margin-top:8px">'
     + '<button id="r-balance">查询余额（免费）</button>'
     + '<span id="r-balance-msg" class="muted" style="font-size:12px"></span></div>'
-    + '<div class="paywarn">⚠ 接码平台<b>成功取到验证码时扣费</b>（' + REG_PRICE + ' 元/个，关键词通道），'
-    + '取号后没来短信不扣费，订单会自动释放并退款。'
-    + '请确认数量和余额后再开始。</div>'
-    + '<div class="hint">接码平台需<b>直连</b>访问，请关闭 VPN / 全局代理。'
-    + '每个号码会依次：取号 → 讯飞发码 → 等待短信 → 验证码登录 → 自动设置登录密码并验证，'
-    + '成功即为永久账号。</div>'
+    + '<div class="paywarn" id="r-paywarn"></div>'
+    + '<div class="hint">接码平台需<b>直连</b>（关闭 VPN/代理）。流程：取号 → 讯飞发码 → 收码登录 → '
+    + '入库前模型检测（降级号不入库）→ 设密。</div>'
     + '<div id="regLog" style="display:none"></div>'
     + '<div class="ops">'
     + '<button onclick="closeSmsReg()">取消</button>'
     + '<button class="primary" id="r-start">开始注册（收费）</button></div>';
   $('regMask').classList.add('open');
   REG_INVITE_SEL = new Set();
+  REG_QUOTE = null;
   $('r-invite-search').oninput = renderInvitePicker;
   $('r-invite-clear').onclick = () => { REG_INVITE_SEL = new Set(); renderInvitePicker(); };
   renderInvitePicker();
-  $('r-balance').onclick = queryFysmsBalance;
+  $('r-channel').onchange = applyRegChannel;
+  $('r-keyword').oninput = () => { $('r-keyword').dataset.touched = '1'; };
+  applyRegChannel();
+  $('r-balance').onclick = queryRegBalance;
   $('r-start').onclick = startSmsReg;
 }
 
 function regCredentials() {
+  if (regChannel() === 'onesms') {
+    return { channel: 'onesms', onesms_api_key: $('r-key-input').value.trim() };
+  }
   return {
+    channel: 'fysms',
     fysms_username: $('r-user').value.trim(),
     fysms_password: $('r-pass').value,
   };
 }
 
-async function queryFysmsBalance() {
+async function queryRegBalance() {
   const msg = $('r-balance-msg');
+  const ch = regChannel();
   msg.textContent = '查询中…';
   try {
-    const res = await api('/api/panel/fysms/balance', {
-      method: 'POST', body: JSON.stringify(regCredentials())});
-    if (typeof res.price === 'number') REG_PRICE = res.price;
-    msg.textContent = '余额 ' + res.balance + ' 元 · 约可注册 '
-      + (res.affordable ?? '?') + ' 个（' + res.price + ' 元/个）';
-    toast('fysms 余额：' + res.balance + ' 元', 'ok');
+    if (ch === 'onesms') {
+      const res = await api('/api/panel/onesms/quote', {
+        method: 'POST', body: JSON.stringify(regCredentials())});
+      REG_QUOTE = res;
+      msg.textContent = '报价 ' + (res.fee ?? '?') + ' 美分/个（约 '
+        + (res.fee_usd ?? '?') + ' ' + (res.currency || 'USD') + '）· '
+        + (res.available ? '有号' : '暂无可用号码');
+      toast('1-sms 报价：' + (res.fee_usd ?? '?') + ' ' + (res.currency || 'USD'),
+        res.available ? 'ok' : 'err');
+    } else {
+      const res = await api('/api/panel/fysms/balance', {
+        method: 'POST', body: JSON.stringify(regCredentials())});
+      if (typeof res.price === 'number') REG_PRICE = res.price;
+      applyRegChannel();          // refresh the price shown in the warning
+      msg.textContent = '余额 ' + res.balance + ' 元 · 约可注册 '
+        + (res.affordable ?? '?') + ' 个（' + res.price + ' 元/个）';
+      toast('fysms 余额：' + res.balance + ' 元', 'ok');
+    }
   } catch (e) {
     msg.textContent = '查询失败';
-    toast('余额查询失败：' + e.message, 'err');
+    toast((ch === 'onesms' ? '报价查询失败：' : '余额查询失败：') + e.message, 'err');
   }
+}
+
+function setRegLog(text) {
+  const box = $('regLog');
+  if (!box) return;
+  box.style.display = 'block';
+  box.textContent = text || '';
+  box.scrollTop = box.scrollHeight;
+}
+
+async function refreshRegProgress() {
+  try {
+    const p = await api('/api/panel/sms-progress');
+    if (p && Array.isArray(p.lines) && p.lines.length) {
+      setRegLog(p.lines.join('\n'));
+    }
+  } catch (e) { /* progress polling is best-effort */ }
 }
 
 function regLine(text) {
@@ -2003,15 +2197,35 @@ async function startSmsReg() {
   if (REG_BUSY) return;
   const count = parseInt($('r-count').value || '1', 10);
   if (!(count >= 1 && count <= 20)) { toast('数量需在 1-20 之间', 'err'); return; }
+  const ch = regChannel();
   const creds = regCredentials();
-  if (!creds.fysms_username) { toast('请填写 fysms 账号', 'err'); return; }
-  if (!creds.fysms_password && !(LAST_STATE.config || {}).fysms_password_set) {
-    toast('请填写 fysms 密码', 'err'); return;
+  if (ch === 'onesms') {
+    if (!creds.onesms_api_key && !(LAST_STATE.config || {}).onesms_api_key_set) {
+      toast('请填写 1-sms API Key', 'err'); return;
+    }
+  } else {
+    if (!creds.fysms_username) { toast('请填写 fysms 账号', 'err'); return; }
+    if (!creds.fysms_password && !(LAST_STATE.config || {}).fysms_password_set) {
+      toast('请填写 fysms 密码', 'err'); return;
+    }
+  }
+  const prefixes = ch === 'onesms' ? regPrefixes() : [];
+  if (prefixes.some(p => !/^\d{1,5}$/.test(p))) {
+    toast('号段开头必须是 1-5 位数字', 'err'); return;
   }
   const inviters = [...REG_INVITE_SEL];
-  if (!confirm('接码平台在成功取到验证码时扣费（' + REG_PRICE + ' 元/个，关键词通道）。\n'
+  const brief = ch === 'onesms'
+    ? '1-sms 通用短信：取号时按实时报价扣费（约 '
+      + (REG_QUOTE && REG_QUOTE.fee_usd != null ? REG_QUOTE.fee_usd : '?')
+      + ' ' + ((REG_QUOTE && REG_QUOTE.currency) || 'USD') + '/个），'
+      + '未收到短信会提交释放（是否退费以平台为准）。\n'
+      + (prefixes.length
+          ? '只接收 ' + prefixes.join('/') + ' 开头的号码（不匹配会释放重取）。\n' : '')
+      + '本次最多 ' + count + ' 个号码。\n'
+    : '接码平台在成功取到验证码时扣费（' + REG_PRICE + ' 元/个，关键词通道）。\n'
       + '本次最多 ' + count + ' 个号码，最高约 ' + (count * REG_PRICE).toFixed(2)
-      + ' 元；没收到短信的号码不扣费。\n'
+      + ' 元；没收到短信的号码不扣费。\n';
+  if (!confirm(brief
       + (inviters.length
           ? '注册成功后，每个新号会随机绑定所选 ' + inviters.length
             + ' 个账号之一的邀请码（双方各得 5000 永久积分）。\n' : '')
@@ -2021,7 +2235,10 @@ async function startSmsReg() {
   const btn = $('r-start');
   btn.disabled = true; btn.textContent = '注册中…';
   $('regLog').textContent = '';
-  regLine('开始注册 ' + count + ' 个号码…');
+  $('regLog').style.display = 'block';
+  regLine('提交中…');
+  if (REG_POLL) clearInterval(REG_POLL);
+  REG_POLL = setInterval(refreshRegProgress, 700);
   try {
     const body = Object.assign({}, creds, {
       count,
@@ -2032,10 +2249,13 @@ async function startSmsReg() {
       onboarding: $('r-onboarding').checked,
       invite_targets: inviters,
     });
+    if (ch === 'onesms') body.include_prefixes = prefixes;
     // N numbers × (send + up to max_wait); fetch has no timeout, which is
-    // what we want here — the progress log appears only when it returns.
+    // what we want here — detailed progress is polled from sms-progress.
     const res = await api('/api/panel/accounts/register-sms', {
       method: 'POST', body: JSON.stringify(body)});
+    if (REG_POLL) { clearInterval(REG_POLL); REG_POLL = null; }
+    await refreshRegProgress();
     (res.results || []).forEach(r => {
       regLine('[' + r.index + '/' + r.total + '] ' + (r.phone || '—') + '  '
         + (r.ok ? '✓ 成功' + (r.permanent ? '（永久）' : '（未设密码）')
@@ -2049,16 +2269,24 @@ async function startSmsReg() {
       }
     });
     regLine('完成：成功 ' + res.done + '/' + res.requested
-      + '，余额 ' + res.balance_before + ' → ' + res.balance_after
-      + (res.charged !== null && res.charged !== undefined
-          ? '（实际扣费 ' + res.charged.toFixed(2) + ' 元）' : ''));
+      + (res.channel === 'onesms'
+          ? (res.charged !== null && res.charged !== undefined
+              ? '，接口返回费用合计 ' + res.charged + ' ' + (res.currency || 'USD')
+              : '')
+          : '，余额 ' + res.balance_before + ' → ' + res.balance_after
+            + (res.charged !== null && res.charged !== undefined
+                ? '（实际扣费 ' + res.charged.toFixed(2) + ' 元）' : ''))
+      + (res.downgraded ? '，降级号 ' + res.downgraded + ' 个未入库' : ''));
     toast('接码注册完成：成功 ' + res.done + '/' + res.requested,
       res.done ? 'ok' : 'err');
     if (res.state) { LAST_STATE = res.state; render(res.state); }
   } catch (e) {
+    if (REG_POLL) { clearInterval(REG_POLL); REG_POLL = null; }
+    await refreshRegProgress();
     regLine('失败：' + e.message);
     toast('接码注册失败：' + e.message, 'err');
   } finally {
+    if (REG_POLL) { clearInterval(REG_POLL); REG_POLL = null; }
     REG_BUSY = false;
     btn.disabled = false; btn.textContent = '开始注册（收费）';
   }

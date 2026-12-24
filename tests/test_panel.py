@@ -539,5 +539,93 @@ class TestPanelAuth(PanelHarness, unittest.TestCase):
         self.assertEqual(status, 200)
 
 
+class TestPanelAccountModelTools(PanelHarness, unittest.TestCase):
+    """账号管理弹窗：获取最新模型 + SSE 流式连通测试。"""
+
+    def test_refresh_account_models_updates_list(self):
+        self.upstream.models_payload = {
+            "object": "list",
+            "data": [{"id": "GLM-5.3-Flash"}, {"id": "spark-x2.6-low"}],
+        }
+        status, payload = self.post(
+            "/api/panel/accounts/refresh-models", {"name": "a"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["models"], ["GLM-5.3-Flash", "spark-x2.6-low"])
+        self.assertEqual(payload["count"], 2)
+        acc = self.gateway.pool.get("a")
+        self.assertEqual(acc.models, ("GLM-5.3-Flash", "spark-x2.6-low"))
+        self.assertTrue(acc.models_updated_at)
+        state_acc = next(x for x in payload["state"]["accounts"]
+                         if x["name"] == "a")
+        self.assertEqual(state_acc["models"], ["GLM-5.3-Flash", "spark-x2.6-low"])
+
+    def test_refresh_models_unknown_account_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/panel/accounts/refresh-models", {"name": "nope"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_sse_model_test_succeeds(self):
+        status, payload = self.post("/api/panel/accounts/test-model",
+                                    {"name": "a", "model": "fake-model"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["status"], 200)
+        self.assertGreaterEqual(payload["events"], 1)
+        self.assertTrue(payload["sample"])
+        self.assertIsNotNone(payload["ttfb_ms"])
+        calls = [c for c in self.upstream.calls
+                 if c["path"].endswith("/chat/completions")]
+        self.assertEqual(calls[-1]["token"], "s1")     # 用该账号自己的 session
+        self.assertTrue(calls[-1]["body"].get("stream"))
+
+    def test_sse_model_test_rejects_model_not_in_list(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/panel/accounts/test-model",
+                      {"name": "a", "model": "other-model"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_sse_model_test_reports_upstream_failure(self):
+        self.upstream.reject_with = {"fake-model": (504, "upstream hiccup")}
+        status, payload = self.post("/api/panel/accounts/test-model",
+                                    {"name": "a", "model": "fake-model"})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("504", payload["error"])
+
+    def test_sse_model_test_empty_stream_is_failure(self):
+        self.upstream.empty_stream_sessions = ["s1"]
+        status, payload = self.post("/api/panel/accounts/test-model",
+                                    {"name": "a", "model": "fake-model"})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("data 事件", payload["error"])
+
+    def test_sse_model_test_timeout(self):
+        self.upstream.scripted_streams["s1"] = [("sleep", 1.0), ("done", None)]
+        self.cfg["model_test_timeout"] = 0.3
+        started = time.time()
+        status, payload = self.post("/api/panel/accounts/test-model",
+                                    {"name": "a", "model": "fake-model"})
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("超时", payload["error"])
+        self.assertLess(time.time() - started, 2.0)
+
+    def test_sse_model_test_success_clears_cooldown(self):
+        acc = self.gateway.pool.get("a")
+        acc.cooldown_until = time.time() + 5000
+        acc.cooldown_reason = "quota"
+        acc.last_error = "team quota"
+        status, payload = self.post("/api/panel/accounts/test-model",
+                                    {"name": "a", "model": "fake-model"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload.get("cooldown_cleared"))
+        self.assertFalse(acc.in_cooldown)
+        self.assertEqual(acc.last_error, "")
+
+
 if __name__ == "__main__":
     unittest.main()

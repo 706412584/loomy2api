@@ -85,6 +85,12 @@ DEFAULTS: Dict[str, Any] = {
     #: Fallback for the value above (older configs only carry this one).
     "stream_stall_seconds": 180,
     "cooldown_seconds": 300,
+    #: HTTP 429（上游「模型服务当前繁忙」）的单独冷却时间：只是短暂限流，
+    #: 用 30 秒而不是通用的 5 分钟。
+    "rate_limit_cooldown_seconds": 30,
+    #: 短冷却账号的自愈探测间隔（秒）；0 = 关闭。探测是一次免费的额度读取，
+    #: 成功就提前解除冷却，不用等满 cooldown_seconds。
+    "cooldown_heal_seconds": 10,
     #: After the account service rejects the stored password (or throttles
     #: logins), don't attempt another password login for this long.  The
     #: existing session keeps working meanwhile; retrying only extends the
@@ -147,16 +153,25 @@ DEFAULTS: Dict[str, Any] = {
     "sessions_from_client": True, # also honour the desktop client's session
     "client_root": "",            # override the client's data dir (tests)
 
-    # SMS registration (fysms 接码平台) -------------------------------------
+    # SMS registration (fysms / 1-sms 接码平台) ----------------------------
     # Credentials are written here only when the user enters them in the
-    # panel / CLI; the API never returns the password.
+    # panel / CLI; the API never returns the password / API Key.
     "fysms_username": "",
     "fysms_password": "",
     "fysms_keyword": "讯飞",      # SMS title/keyword used to match the code
     "fysms_max_wait": 120,        # seconds to wait for one SMS
+    #: 1-sms.com（One SMS）通用短信：只用 API Key 鉴权（请求头 apiKey）。
+    "onesms_api_key": "",
+    "onesms_keyword": "讯飞",
+    #: 命中这些号段前缀的号码立即释放并重取（1-sms 无号段筛选参数）。
+    "onesms_exclude_prefixes": ["16"],
+    #: 只接受这些开头的号码（空 = 不限；不匹配的同样释放并重取）。
+    "onesms_include_prefixes": [],
     #: The "lite" Android build ships without SMS registration; it sets this
     #: to false so the endpoint and the panel button disappear together.
     "sms_registration": True,
+    #: 账号管理弹窗「测试连通（SSE 流式）」的单次超时（秒）。
+    "model_test_timeout": 30,
 
     # identity_mode: per_account → each account gets its own devid / campus id;
     #                client       → mirror the shipped client exactly.

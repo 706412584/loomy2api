@@ -86,6 +86,9 @@ class AccountPool:
         self._probe_requested = threading.Event()
         self._probe_thread: Optional[threading.Thread] = None
         self._password_thread: Optional[threading.Thread] = None
+        self._heal_thread: Optional[threading.Thread] = None
+        #: 冷却自愈探测里触发过后台重登的账号 → 上次触发时间（网络异常时避免每 10s 狂打登录）
+        self._heal_recovery_at: Dict[str, float] = {}
         self.load()
 
     def _account_lock(self, name: str) -> threading.Lock:
@@ -1184,6 +1187,15 @@ class AccountPool:
                      f"（{acc.last_error}）")
             self.save(force=True)
             return
+        if status == 429:
+            # 上游「模型服务当前繁忙」多是短时限流：用单独的短冷却（默认 30s），
+            # 配合 10s 自愈探测，很快就能回到池子里。
+            cooldown = float(self.cfg.get("rate_limit_cooldown_seconds") or 30)
+            acc.cooldown(cooldown, acc.last_error)
+            self.log(f"账号 {acc.name} 触发限流 HTTP 429 → 冷却 {cooldown:.0f}s"
+                     f"（{acc.last_error}）")
+            self.save()
+            return
         cooldown = float(self.cfg.get("cooldown_seconds") or 300)
         acc.cooldown(cooldown, acc.last_error)
         self.log(f"账号 {acc.name} 失败 HTTP {status} → 冷却 {cooldown:.0f}s（{acc.last_error}）")
@@ -1385,6 +1397,21 @@ class AccountPool:
         return {"models": union, "probed": len(rows) - len(failed),
                 "failed": failed}
 
+    def record_account_models(self, acc: Account, ids: Sequence[str]) -> None:
+        """Record a freshly fetched catalogue for one account.
+
+        Same bookkeeping as :meth:`probe_models` (entitlement history,
+        ``acc.models``/``models_updated_at``, pool seen-model set), used by
+        the panel's per-account 「获取最新模型」 button.  Caller saves the pool.
+        """
+        new = tuple(str(m) for m in ids)
+        with acc.models_lock:
+            self._note_models_locked(acc, new)
+            acc.models = new
+            acc.models_updated_at = int(time.time())
+        with self._lock:
+            self._seen_models.update(new)
+
     def model_stats(self) -> Dict[str, int]:
         """How many accounts are entitled to each model id."""
         counts: Dict[str, int] = {}
@@ -1426,7 +1453,14 @@ class AccountPool:
         self._password_thread = threading.Thread(
             target=self._audit_passwords_once, name="password-audit", daemon=True)
         self._password_thread.start()
-        self.log("账号守护线程已启动（续期 + 额度刷新 + 模型权限探测 + 密码巡检）")
+        # Short-cooldown self-healing: every 10s (configurable) probe cooled
+        # accounts with a free read and lift the cooldown as soon as they
+        # answer again, instead of sitting out the whole 5-minute bench.
+        if self._heal_thread is None or not self._heal_thread.is_alive():
+            self._heal_thread = threading.Thread(
+                target=self._cooldown_heal_loop, name="cooldown-heal", daemon=True)
+            self._heal_thread.start()
+        self.log("账号守护线程已启动（续期 + 额度刷新 + 模型权限探测 + 密码巡检 + 冷却自愈）")
 
     def _audit_passwords_once(self) -> None:
         """Verify every stored password once, repairing the rejected ones.
@@ -1497,6 +1531,73 @@ class AccountPool:
                              f"{'关闭' if raw is not None and float(raw) <= 0 else f'{float(raw) if raw is not None else 60:g} 分钟'}）")
             except Exception as exc:                    # noqa: BLE001
                 self.log(f"刷新模型权限失败：{exc}")
+
+    def _cooldown_heal_loop(self) -> None:
+        """Short-cooldown self-healing probe (default: every 10 seconds)."""
+        while not self._stop.is_set():
+            raw = self.cfg.get("cooldown_heal_seconds")
+            seconds = 10.0 if raw is None else float(raw)
+            if seconds <= 0:
+                return
+            if self._stop.wait(max(1.0, seconds)):
+                break
+            try:
+                self.heal_cooled_accounts()
+            except Exception as exc:                    # noqa: BLE001
+                self.log(f"冷却自愈探测异常：{exc}")
+
+    def heal_cooled_accounts(self) -> int:
+        """Probe short-cooldown accounts once and lift those that healed.
+
+        A cooldown from a transient failure is a 5-minute bench, but the
+        upstream often accepts the account again within seconds.  Every
+        ``cooldown_heal_seconds`` (default 10s) this runs one **free**,
+        authenticated quota read per short-cooldown account and clears the
+        cooldown on success, so a recovered account re-enters routing without
+        waiting out the whole window.  Quota cooldowns (until next midnight)
+        are left alone; a rejected session (401) schedules the normal
+        background password relogin when possible.
+        """
+        targets = [a for a in list(self.accounts)
+                   if a.enabled and not a.banned and a.in_cooldown
+                   and a.cooldown_reason != "quota" and a.session]
+        if not targets:
+            return 0
+
+        def probe(acc: Account) -> bool:
+            try:
+                quota = self.gateway.quota(acc.session, proxy=acc.proxy)
+            except UpstreamError as exc:
+                if (exc.status == 401 and acc.has_password
+                        and not self._login_blocked(acc)):
+                    # session rejected: try the normal background relogin,
+                    # at most once a minute per account so a network failure
+                    # cannot turn this into a login loop.
+                    last = self._heal_recovery_at.get(acc.name, 0.0)
+                    if time.time() - last >= 60.0:
+                        self._heal_recovery_at[acc.name] = time.time()
+                        self.schedule_recovery(acc)
+                return False
+            except Exception:                        # noqa: BLE001
+                return False
+            acc.balance = quota.get("balance")
+            acc.daily_balance = quota.get("daily_balance")
+            acc.available = quota.get("available")
+            if quota.get("ledger_total") is not None:
+                acc.ledger_total = int(quota["ledger_total"])
+            acc.quota_updated_at = int(time.time())
+            acc.quota_checked_at = acc.quota_updated_at
+            acc.quota_auth_faults = 0
+            acc.clear_cooldown()
+            acc.last_error = ""
+            self.log(f"账号 {acc.name} 冷却自愈（读取成功），已提前解除冷却")
+            return True
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            healed = sum(1 for ok in pool.map(probe, targets) if ok)
+        if healed:
+            self.save(force=True)
+        return healed
 
     def _maintain(self, acc: Account, upgrade_days: float) -> None:
         try:

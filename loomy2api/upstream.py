@@ -516,7 +516,7 @@ class ModelGateway:
 
     def stream(self, session: str, suffix: str, payload: Dict[str, Any],
                extra_headers: Optional[Dict[str, str]] = None,
-               proxy: str = ""):
+               proxy: str = "", timeout: Optional[float] = None):
         chat = suffix == "chat/completions"
         if chat:
             payload = _sanitize_chat_payload(payload)
@@ -526,7 +526,7 @@ class ModelGateway:
         return open_stream(
             self._url(suffix), method="POST",
             headers=headers, body=body,
-            timeout=float(self.cfg.get("timeout") or 1200),
+            timeout=float(timeout or self.cfg.get("timeout") or 1200),
             proxy=self._egress(proxy))
 
 

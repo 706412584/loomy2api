@@ -23,6 +23,7 @@ Endpoints
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -99,6 +100,10 @@ class Panel:
                                                 thread_name_prefix="quota")
         self._refreshing: Dict[str, Any] = {}
         self._refresh_lock = threading.Lock()
+        # 接码注册的实时详细日志（最近一次批次，供前端轮询显示）。
+        self._sms_log: List[str] = []
+        self._sms_running = False
+        self._sms_started_at = 0.0
 
     # ------------------------------------------------------------ helpers
 
@@ -269,6 +274,13 @@ class Panel:
                 "fysms_password_set": bool(self.gw.cfg.get("fysms_password")),
                 "fysms_keyword": self.gw.cfg.get("fysms_keyword") or "讯飞",
                 "fysms_max_wait": self.gw.cfg.get("fysms_max_wait") or 120,
+                # 1-sms（One SMS 通用短信）：只暴露「是否已保存」与关键词，绝不回传 apiKey。
+                "onesms_api_key_set": bool(self.gw.cfg.get("onesms_api_key")),
+                "onesms_keyword": self.gw.cfg.get("onesms_keyword") or "讯飞",
+                "onesms_exclude_prefixes": list(
+                    self.gw.cfg.get("onesms_exclude_prefixes") or []),
+                "onesms_include_prefixes": list(
+                    self.gw.cfg.get("onesms_include_prefixes") or []),
                 "sms_registration": bool(self.gw.cfg.get("sms_registration", True)),
             },
             "accounts": accounts,
@@ -292,6 +304,7 @@ class Panel:
             "auto_repair_password", "auto_set_password",
             "fysms_username", "fysms_password", "fysms_keyword",
             "fysms_max_wait",
+            "onesms_api_key", "onesms_keyword",
         }
         changes = {k: v for k, v in payload.items() if k in editable}
 
@@ -773,22 +786,109 @@ class Panel:
         self.log(f"[panel] fysms 余额：{balance} 元（{username}）")
         return result
 
-    def register_sms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _onesms_credentials(self, payload: Dict[str, Any]) -> str:
+        """Use the submitted 1-sms API Key, else the stored one."""
+        api_key = str(payload.get("onesms_api_key") or "").strip()
+        if not api_key:
+            api_key = str(self.gw.cfg.get("onesms_api_key") or "").strip()
+        if not api_key:
+            raise PoolError("需要 1-sms API Key / onesms apiKey required")
+        return api_key
+
+    def _remember_onesms(self, api_key: str) -> None:
+        if api_key and self.gw.cfg.get("onesms_api_key") != api_key:
+            self.gw.cfg.update({"onesms_api_key": api_key})
+            self._write_config({"onesms_api_key": api_key})
+
+    def onesms_quote(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Read-only: One SMS 通用短信公开报价（不取号、不扣费）。"""
         if not self.gw.cfg.get("sms_registration", True):
             raise PoolError("此版本未包含接码注册 / SMS registration is disabled "
                             "in this build")
+        api_key = self._onesms_credentials(payload or {})
+        from .onesms import OneSmsClient
+        client = OneSmsClient(api_key,
+                              base=str(self.gw.cfg.get("onesms_base") or ""))
+        quote = client.quote() or {}
+        self._remember_onesms(api_key)
+        fee = quote.get("fee")
+        fee_num = float(fee) if isinstance(fee, (int, float)) else None
+        result = {
+            "ok": True,
+            "available": bool(quote.get("available")),
+            "currency": str(quote.get("currency") or "USD"),
+            "fee": fee,
+            "fee_usd": (round(fee_num / 100, 4) if fee_num is not None else None),
+            "affordable": None,     # 1-sms 没有余额查询接口
+            "api_key_saved": bool(self.gw.cfg.get("onesms_api_key")),
+        }
+        self.log(f"[panel] 1-sms 通用短信报价：{result['fee_usd']} "
+                 f"{result['currency']}/个，可用={result['available']}")
+        return result
+
+    # ------------------------------------------------ SMS registration log
+
+    def _sms_stage(self, text: str) -> None:
+        """Append one detailed registration log line (time-stamped)."""
+        self._sms_log.append(f"[{time.strftime('%H:%M:%S')}] {text}")
+        if len(self._sms_log) > 2000:
+            del self._sms_log[:len(self._sms_log) - 2000]
+
+    def sms_progress(self) -> Dict[str, Any]:
+        """Read-only progress snapshot for the current/last SMS batch."""
+        return {"ok": True, "running": self._sms_running,
+                "started_at": self._sms_started_at,
+                "lines": list(self._sms_log)}
+
+    def register_sms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Take a number, log in by SMS and upgrade it to a permanent account.
 
         This **spends money** (one code per number), so it refuses to run
         without an explicit ``confirm: true``.  Requests are serialized with a
         lock: two concurrent batches would both take numbers and could trip
         the platform's anti-abuse rules.
+
+        ``channel`` 选择接码平台：``fysms``（默认）或 ``onesms``（1-sms 通用短信）。
         """
+        if not self.gw.cfg.get("sms_registration", True):
+            raise PoolError("此版本未包含接码注册 / SMS registration is disabled "
+                            "in this build")
         if not payload.get("confirm"):
             raise PoolError(
                 "接码注册会按号码收费，需要 confirm=true 确认 / "
                 "this spends money; pass confirm=true to proceed")
-        username, password = self._fysms_credentials(payload)
+
+        from .smsreg import (collect_invite_codes, normalize_channel,
+                             register_batch)
+        try:
+            channel = normalize_channel(payload.get("channel"))
+        except ValueError as exc:
+            raise PoolError(str(exc)) from None
+
+        if channel == "onesms":
+            api_key = self._onesms_credentials(payload)
+            username, password = "", ""
+        else:
+            username, password = self._fysms_credentials(payload)
+            api_key = ""
+
+        # 1-sms 指定开头（多选）：只接受这些前缀的号码，不匹配的会释放重取。
+        include_prefixes: List[str] = []
+        if channel == "onesms":
+            raw_prefixes = payload.get("include_prefixes")
+            if raw_prefixes is None:
+                raw_prefixes = self.gw.cfg.get("onesms_include_prefixes") or []
+            if not isinstance(raw_prefixes, list):
+                raise PoolError("include_prefixes 必须是开头数组")
+            for raw in raw_prefixes:
+                prefix = str(raw or "").strip()
+                if not prefix:
+                    continue
+                if not re.fullmatch(r"\d{1,5}", prefix):
+                    raise PoolError(f"号段开头必须是 1-5 位数字：{prefix}")
+                if prefix not in include_prefixes:
+                    include_prefixes.append(prefix)
+
         try:
             count = int(payload.get("count") or 1)
         except (TypeError, ValueError):
@@ -799,8 +899,9 @@ class Panel:
         manual = str(payload.get("password") or "").strip()
         if manual:
             self._validate_password(manual)
-        keyword = str(payload.get("keyword") or
-                      self.gw.cfg.get("fysms_keyword") or "讯飞").strip()
+        default_kw = (self.gw.cfg.get("onesms_keyword") if channel == "onesms"
+                      else self.gw.cfg.get("fysms_keyword"))
+        keyword = str(payload.get("keyword") or default_kw or "讯飞").strip()
         try:
             max_wait = int(payload.get("max_wait") or
                            self.gw.cfg.get("fysms_max_wait") or 120)
@@ -818,9 +919,6 @@ class Panel:
         if len(invite_targets) > 5:
             raise PoolError("最多选择 5 个绑定邀请码的账号 / at most 5 inviters")
 
-        from .fysms import CODE_PRICE
-        from .smsreg import collect_invite_codes, register_batch
-
         # Resolve the deliverable codes *before* spending: if none of the
         # selected accounts can hand out a code, fail now instead of buying
         # numbers that then cannot be bound.
@@ -830,29 +928,69 @@ class Panel:
 
         if not self._sms_lock.acquire(blocking=False):
             raise PoolError("已有接码注册任务在进行 / another SMS batch is running")
+        self._sms_log = []
+        self._sms_started_at = time.time()
+        self._sms_running = True
         try:
-            self.log(f"[panel] 接码注册开始：{count} 个（标题 {keyword}，"
-                     f"每号约 {CODE_PRICE} 元）"
-                     + (f"，随机绑定邀请码（{len(invite_targets)} 个候选账号）"
-                        if invite_targets else ""))
+            if channel == "onesms" and \
+                    self.gw.cfg.get("onesms_include_prefixes") != include_prefixes:
+                self.gw.cfg.update({"onesms_include_prefixes": include_prefixes})
+                self._write_config({"onesms_include_prefixes": include_prefixes})
+            if channel == "onesms":
+                self.log(f"[panel] 接码注册开始（1-sms 通用短信）：{count} 个"
+                         f"（关键词 {keyword}）"
+                         + (f"，随机绑定邀请码（{len(invite_targets)} 个候选账号）"
+                            if invite_targets else ""))
+            else:
+                from .fysms import CODE_PRICE
+                self.log(f"[panel] 接码注册开始（fysms）：{count} 个"
+                         f"（标题 {keyword}，每号约 {CODE_PRICE} 元）"
+                         + (f"，随机绑定邀请码（{len(invite_targets)} 个候选账号）"
+                            if invite_targets else ""))
+            self._sms_stage(
+                f"开始注册 {count} 个 · 渠道 "
+                f"{'1-sms 通用短信' if channel == 'onesms' else 'fysms'}"
+                f" · 关键词 {keyword}"
+                + (f" · 指定开头 {'/'.join(include_prefixes)}"
+                   if include_prefixes else "")
+                + (f" · 邀请码候选 {len(invite_targets)} 个"
+                   if invite_targets else ""))
             summary = register_batch(
                 self.gw, count,
-                username=username, password=password,
+                channel=channel,
+                username=username, password=password, api_key=api_key,
                 keyword=keyword, max_wait=max_wait,
                 account_password=manual,
                 checkin=bool(payload.get("checkin")),
                 onboarding=bool(payload.get("onboarding")),
                 invite_targets=invite_targets,
+                on_log=self._sms_stage,
             )
-            self._remember_fysms(username, password)
+            if channel == "onesms":
+                self._remember_onesms(api_key)
+            else:
+                self._remember_fysms(username, password)
+            self._sms_stage(
+                f"批次完成：成功 {summary['done']}/{summary['requested']}，"
+                f"失败 {summary['failed']}"
+                + (f"，降级号 {summary['downgraded']} 个未入库"
+                   if summary.get("downgraded") else ""))
+        except Exception as exc:
+            self._sms_stage(f"批次失败：{exc}")
+            raise
         finally:
+            self._sms_running = False
             self._sms_lock.release()
 
-        # Never leak the fysms password back to the client.
+        # Never leak credentials back to the client.
         summary["username"] = username
         summary["state"] = self.state()
-        self.log(f"[panel] 接码注册完成：成功 {summary['done']}/{summary['requested']}，"
-                 f"余额 {summary.get('balance_before')} → {summary.get('balance_after')}")
+        if channel == "onesms":
+            self.log(f"[panel] 接码注册完成（1-sms）：成功 {summary['done']}/"
+                     f"{summary['requested']}，返回费用合计 {summary.get('charged')}")
+        else:
+            self.log(f"[panel] 接码注册完成：成功 {summary['done']}/{summary['requested']}，"
+                     f"余额 {summary.get('balance_before')} → {summary.get('balance_after')}")
         return summary
 
     def update_account(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -996,6 +1134,201 @@ class Panel:
             })
         items.sort(key=lambda m: (m["multiplier"] is None, m["multiplier"] or 0, m["id"] or ""))
         return {"ok": True, "count": len(items), "models": items}
+
+    # ------------------------------------ per-account models & SSE probe
+
+    def refresh_account_models(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """「获取最新模型」：重新探测某个账号的 /models 权限并落盘。"""
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise PoolError("缺少账号名 / name is required")
+        acc = self._resolve_account(name)
+        if not acc.session:
+            raise PoolError(f"账号 {acc.name} 没有可用的 session，请先续期")
+        try:
+            resp = self._with_session(
+                acc, lambda session: self.gw.models_client.models(
+                    session, proxy=acc.proxy))
+        except UpstreamError as exc:
+            raise PoolError(f"获取最新模型失败：{exc}") from exc
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, list):
+            raise PoolError("上游返回的模型列表格式异常")
+        ids = [str(m.get("id")) for m in data
+               if isinstance(m, dict) and m.get("id")]
+        self.pool.record_account_models(acc, ids)
+        self.pool.save(force=True)
+        self.log(f"[panel] {acc.name} 获取最新模型：{len(ids)} 个")
+        return {"ok": True, "name": acc.name, "models": ids, "count": len(ids),
+                "state": self.state()}
+
+    def test_account_model(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """SSE 流式连通测试：用指定账号的 session 调一个已获取的模型。"""
+        name = str(payload.get("name") or "").strip()
+        model = str(payload.get("model") or "").strip()
+        if not name or not model:
+            raise PoolError("需要账号名和模型 / name and model are required")
+        acc = self._resolve_account(name)
+        if not acc.session:
+            raise PoolError(f"账号 {acc.name} 没有可用的 session，请先续期")
+        if acc.models and model not in acc.models:
+            raise PoolError(
+                f"账号 {acc.name} 没有模型 {model} 的权限，请先点「获取最新模型」")
+        prompt = str(payload.get("prompt") or "回复 ok").strip()[:200] or "回复 ok"
+        timeout = float(self.gw.cfg.get("model_test_timeout") or 30)
+        try:
+            result = self._with_session(
+                acc, lambda session: self._stream_probe(acc, session, model,
+                                                        prompt, timeout))
+        except UpstreamError as exc:
+            if getattr(exc, "banned", False):
+                self.pool.mark_banned(acc, str(exc))
+            raise PoolError(f"模型 {model} 测试失败：{exc}") from exc
+        result["name"] = acc.name
+        if result.get("ok") and acc.in_cooldown:
+            # SSE 测试真实跑通 → 账号已恢复，立即解除冷却（包括 quota 冷却）。
+            acc.clear_cooldown(quota=True)
+            acc.last_error = ""
+            self.pool.save(force=True)
+            result["cooldown_cleared"] = True
+            self.log(f"[panel] {acc.name} SSE 测试通过，已立即解除冷却")
+        self.log(f"[panel] {acc.name} SSE 测试 {model}："
+                 f"{'通过' if result.get('ok') else '失败'}"
+                 + (f" 首包 {result.get('ttfb_ms')}ms" if result.get("ok") else "")
+                 + (f"（{result.get('error')}）" if not result.get("ok") else ""))
+        return result
+
+    def _stream_probe(self, acc: Account, session: str, model: str,
+                      prompt: str, timeout: float) -> Dict[str, Any]:
+        """Open an SSE chat stream for one account; stop after first token."""
+        req = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,
+        }
+        started = time.time()
+        try:
+            conn, resp = self.gw.models_client.stream(
+                session, "chat/completions", req, proxy=acc.proxy,
+                timeout=timeout)
+        except Exception as exc:                         # noqa: BLE001
+            return {"ok": False, "model": model, "stream": True,
+                    "error": f"连接失败：{exc}"}
+        status = int(getattr(resp, "status", 0) or 0)
+        ctype = str(resp.getheader("Content-Type") or "")
+        try:
+            if status != 200:
+                raw = resp.read(600)
+                text = raw.decode("utf-8", "replace")
+                if status in (401, 403):
+                    raise UpstreamError(
+                        f"/chat/completions HTTP {status}: {text[:200]}", status)
+                detail = text
+                try:
+                    obj = json.loads(text)
+                    if isinstance(obj, dict):
+                        err = obj.get("error")
+                        detail = str((err.get("message") if isinstance(err, dict)
+                                      else None) or obj.get("message") or text)
+                except Exception:                        # noqa: BLE001
+                    pass
+                return {"ok": False, "model": model, "stream": True,
+                        "status": status,
+                        "error": f"HTTP {status}: {detail[:200]}"}
+            if "text/event-stream" not in ctype.lower():
+                raw = resp.read(2048)
+                text = raw.decode("utf-8", "replace")
+                try:
+                    from .upstream import _check_payload
+                    obj = json.loads(text)
+                    if isinstance(obj, dict):
+                        _check_payload(status, obj, raw, "/chat/completions")
+                except UpstreamError:
+                    raise
+                except Exception:                        # noqa: BLE001
+                    pass
+                return {"ok": False, "model": model, "stream": True,
+                        "status": status,
+                        "error": f"非 SSE 响应（{ctype or '无 Content-Type'}）："
+                                 f"{text[:200]}"}
+
+            ttfb_ms: Optional[int] = None
+            events = 0
+            content = ""
+            reasoning = ""
+            finish = ""
+            deadline = started + timeout
+            while time.time() < deadline:
+                line = resp.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == b"[DONE]":
+                    break
+                events += 1
+                if ttfb_ms is None:
+                    ttfb_ms = int((time.time() - started) * 1000)
+                try:
+                    obj = json.loads(payload.decode("utf-8", "replace"))
+                except Exception:                        # noqa: BLE001
+                    obj = None
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("error"):
+                    err = obj.get("error")
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    return {"ok": False, "model": model, "stream": True,
+                            "status": status, "events": events,
+                            "error": f"上游错误：{str(msg)[:200]}"}
+                choices = obj.get("choices") or []
+                delta: Dict[str, Any] = {}
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                    if choices[0].get("finish_reason"):
+                        finish = str(choices[0].get("finish_reason"))
+                if isinstance(delta, dict):
+                    if delta.get("content"):
+                        content += str(delta["content"])
+                    if delta.get("reasoning_content"):
+                        reasoning += str(delta["reasoning_content"])
+                if content or reasoning or finish:
+                    break
+            elapsed = int((time.time() - started) * 1000)
+            if events == 0:
+                return {"ok": False, "model": model, "stream": True,
+                        "status": status, "elapsed_ms": elapsed,
+                        "error": "SSE 流结束但没有收到任何 data 事件"}
+            if not (content or reasoning or finish):
+                return {"ok": False, "model": model, "stream": True,
+                        "status": status, "events": events,
+                        "elapsed_ms": elapsed,
+                        "error": "收到 SSE 事件但没有文本输出"}
+            return {"ok": True, "model": model, "stream": True,
+                    "status": status,
+                    "ttfb_ms": ttfb_ms if ttfb_ms is not None else elapsed,
+                    "elapsed_ms": elapsed, "events": events,
+                    "sample": (content or reasoning)[:80],
+                    "content": content[:120], "reasoning": reasoning[:120],
+                    "finish_reason": finish}
+        except TimeoutError:
+            return {"ok": False, "model": model, "stream": True,
+                    "status": status,
+                    "elapsed_ms": int((time.time() - started) * 1000),
+                    "error": f"SSE 超时（{timeout:.0f}s 内没有收到数据）"}
+        except UpstreamError:
+            raise
+        except Exception as exc:                         # noqa: BLE001
+            return {"ok": False, "model": model, "stream": True,
+                    "status": status, "error": f"测试异常：{exc}"}
+        finally:
+            for closer in (resp, conn):
+                try:
+                    closer.close()
+                except Exception:                        # noqa: BLE001
+                    pass
 
     def _pick_account(self, name: Any = None) -> Account:
         """Resolve an account by name, else the first usable, else the first."""

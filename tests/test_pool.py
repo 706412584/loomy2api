@@ -137,7 +137,8 @@ class TestPool(unittest.TestCase):
         acc = pool.get("a")
         pool.report_failure(acc, 429, "rate limited")
         self.assertEqual(acc.cooldown_reason, "transient")
-        self.assertLessEqual(acc.cooldown_until, time.time() + 301)
+        # 429 单独用 30 秒短冷却（通用冷却仍是 300 秒）。
+        self.assertLessEqual(acc.cooldown_until, time.time() + 31)
         self.assertEqual(pool.acquire().name, "a")
 
     def test_renewal_does_not_clear_quota_cooldown(self):
@@ -1652,6 +1653,103 @@ class TestModelEventLog(unittest.TestCase):
         # so it cannot prove the 8-day-old row was actually rewritten away.
         on_disk = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual([r["account"] for r in on_disk], ["b", "c"])
+
+
+class TestCooldownHealing(unittest.TestCase):
+    """短冷却账号的自愈探测（每 10s 一次，读取成功即提前解除冷却）。"""
+
+    FUTURE = int(time.time()) + 14 * 86400
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.cfg = make_config(self.dir, "http://127.0.0.1:1/api/v1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _pool(self, accounts):
+        (self.dir / "accounts.json").write_text(
+            json.dumps({"accounts": accounts}), encoding="utf-8")
+        return AccountPool(self.cfg)
+
+    def test_heal_clears_transient_cooldown_on_successful_read(self):
+        pool = self._pool([{
+            "name": "a", "session": "s1", "expireAt": self.FUTURE,
+            "cooldownUntil": time.time() + 239, "cooldownReason": "transient",
+            "lastError": "rate limited",
+        }])
+
+        class G:
+            calls = []
+
+            def quota(self, session, proxy=None):
+                self.calls.append(session)
+                return {"balance": 10, "daily_balance": 20, "available": 30,
+                        "ledger_total": 5}
+
+        pool.gateway = G()
+        acc = pool.get("a")
+        self.assertTrue(acc.in_cooldown)
+        self.assertEqual(pool.heal_cooled_accounts(), 1)
+        self.assertFalse(acc.in_cooldown)
+        self.assertEqual(acc.last_error, "")
+        self.assertEqual(acc.available, 30)
+        self.assertEqual(pool.gateway.calls, ["s1"])
+
+    def test_heal_skips_quota_cooldown(self):
+        pool = self._pool([{
+            "name": "a", "session": "s1", "expireAt": self.FUTURE,
+            "cooldownUntil": time.time() + 5000, "cooldownReason": "quota",
+        }])
+
+        class G:
+            def quota(self, session, proxy=None):
+                raise AssertionError("quota-cooled account must not be probed")
+
+        pool.gateway = G()
+        self.assertEqual(pool.heal_cooled_accounts(), 0)
+        self.assertTrue(pool.get("a").in_cooldown)
+
+    def test_heal_keeps_cooldown_when_read_still_fails(self):
+        from loomy2api.upstream import UpstreamError
+        pool = self._pool([{
+            "name": "a", "session": "s1", "expireAt": self.FUTURE,
+            "cooldownUntil": time.time() + 100, "cooldownReason": "transient",
+        }])
+
+        class G:
+            def quota(self, session, proxy=None):
+                raise UpstreamError("still busy", 429)
+
+        pool.gateway = G()
+        self.assertEqual(pool.heal_cooled_accounts(), 0)
+        self.assertTrue(pool.get("a").in_cooldown)
+
+    def test_heal_relogins_rejected_session_in_background(self):
+        from loomy2api.upstream import UpstreamError
+        from tests.support import FakeAccountClient
+        pool = self._pool([{
+            "name": "a", "loginid": "13800000001", "password": "pw",
+            "passwordVerifiedAt": int(time.time()),
+            "session": "old", "expireAt": self.FUTURE,
+            "cooldownUntil": time.time() + 200, "cooldownReason": "transient",
+        }])
+
+        class G:
+            def quota(self, session, proxy=None):
+                if session == "old":
+                    raise UpstreamError("session invalid", 401)
+                return {"balance": 1, "daily_balance": 2, "available": 3}
+
+        pool.gateway = G()
+        pool.client = FakeAccountClient()
+        self.assertEqual(pool.heal_cooled_accounts(), 0)   # schedules relogin
+        pool.wait_recovery(5)
+        acc = pool.get("a")
+        self.assertFalse(acc.in_cooldown)
+        self.assertEqual(acc.session, "testsession1")
+        self.assertEqual(acc.available, 3)
 
 
 if __name__ == "__main__":

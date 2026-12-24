@@ -196,8 +196,13 @@ class Gateway:
             # fan out over the whole pool again minutes later.
             self.pool._last_model_probe = time.time()
             union = result["models"]
-            data = sorted((_annotate_declared_capabilities(m)
-                           for m in union.values()),
+            # The upstream still lists the seedance ids (as output_modalities
+            # video) but they are closed — every call answers 404 "该模型暂未
+            # 开放".  Keep them out of the advertised catalogue so clients do
+            # not offer a model that cannot serve; a direct call by id still
+            # goes through ``preferred_accounts`` below.
+            data = sorted((m for m in union.values()
+                           if str(m.get("id") or "") not in C.VIDEO_MODEL_IDS),
                           key=lambda m: str(m.get("id") or ""))
             with self._models_lock:
                 if data:
@@ -354,30 +359,6 @@ def _image_backend_tag(url: str) -> str:
         if _IMAGE_BACKEND_PATH_RE.match(segment.lower()):
             return segment
     return ""
-
-
-def _annotate_declared_capabilities(model: dict) -> dict:
-    """Make the catalogue tell the truth about the seedance ids.
-
-    The upstream lists them with ``output_modalities: ["video"]``, but
-    /chat/completions answers with a text screenplay — the model's own
-    reasoning says it cannot generate video (measured 2026-11-30, all three
-    ids, refunded at the text rate).  Advertising video makes clients offer a
-    capability that does not exist, so report ``text`` and keep the upstream's
-    claim in ``declared_output_modalities``.
-    """
-    model_id = str(model.get("id") or "")
-    if model_id not in C.VIDEO_MODEL_IDS:
-        return model
-    caps = dict(model.get("capabilities") or {})
-    declared = list(caps.get("output_modalities") or [])
-    if not declared or "video" not in declared:
-        return model
-    caps["declared_output_modalities"] = declared
-    caps["output_modalities"] = ["text"]
-    caps["note"] = ("上游目录声明 video，实测只返回文字脚本"
-                    " / declared video, actually answers with text")
-    return {**model, "capabilities": caps, "type": "chat"}
 
 
 def _image_model_key(value: str) -> str:
@@ -727,6 +708,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/panel/models":
                 refresh = "refresh=1" in (self.path or "")
                 return self._json(200, self.gateway.panel.models({"refresh": refresh}))
+            if path == "/api/panel/sms-progress":
+                return self._json(200, self.gateway.panel.sms_progress())
             if path == "/api/panel/points":
                 name = self._query("name")
                 return self._json(200, self.gateway.panel.points({"name": name}))
@@ -808,10 +791,13 @@ class Handler(BaseHTTPRequestHandler):
             "/api/panel/accounts/passwords": panel.set_passwords,
             "/api/panel/accounts/register-sms": panel.register_sms,
             "/api/panel/fysms/balance": panel.fysms_balance,
+            "/api/panel/onesms/quote": panel.onesms_quote,
             "/api/panel/accounts/remove": panel.remove_account,
             "/api/panel/accounts/renew": panel.renew_account,
             "/api/panel/accounts/reset-cooldown": panel.reset_cooldown,
             "/api/panel/accounts/check": panel.check_accounts,
+            "/api/panel/accounts/refresh-models": panel.refresh_account_models,
+            "/api/panel/accounts/test-model": panel.test_account_model,
             "/api/panel/accounts/identity": panel.identity,
             "/api/panel/refresh": lambda _p: panel.refresh(_p),
             "/api/panel/config": panel.update_config,
@@ -896,7 +882,8 @@ class Handler(BaseHTTPRequestHandler):
         requested_model = str(body.get("model") or "")
         acc = gw.pool.acquire(model=requested_model)
         status, headers, data = gw.models_client.call(acc.session, suffix, body,
-                                                      extra_headers=extra)
+                                                      extra_headers=extra,
+                                                      proxy=acc.proxy)
         if status == 200:
             # a dead session answers 200 with a JSON envelope on these
             # endpoints too — surface it as the error it is
@@ -956,7 +943,8 @@ class Handler(BaseHTTPRequestHandler):
             tried.append(acc.name)
             try:
                 status, headers, data = gw.models_client.call(
-                    acc.session, "images/generations", body, extra_headers=extra)
+                    acc.session, "images/generations", body, extra_headers=extra,
+                    proxy=acc.proxy)
             except Exception as exc:                    # noqa: BLE001
                 gw.log(f"[images] {acc.name} 请求异常：{exc}")
                 status, headers, data = 0, {}, b""
@@ -1087,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
             tried.append(acc.name)
             started = time.time()
             status, _hdrs, data = gw.models_client.call(
-                acc.session, "chat/completions", req, extra)
+                acc.session, "chat/completions", req, extra, proxy=acc.proxy)
             if status == 200:
                 # 200 + business envelope = a dead session, not a completion
                 fault = business_error_status(data)
@@ -1237,7 +1225,7 @@ class Handler(BaseHTTPRequestHandler):
                 return None, None, resp
             tried.append(acc.name)
             conn, resp = gw.models_client.stream(acc.session, "chat/completions",
-                                                 req, extra)
+                                                 req, extra, proxy=acc.proxy)
             if resp.status == 200:
                 # A dead session still answers 200 — with a JSON business
                 # envelope and no SSE at all.  Returning it as a stream is what
@@ -1595,7 +1583,8 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             started = time.time()
-            status, _h, data = gw.models_client.call(acc.session, "chat/completions", payload)
+            status, _h, data = gw.models_client.call(acc.session, "chat/completions",
+                                                      payload, proxy=acc.proxy)
             if status == 200:
                 fault = business_error_status(data)
                 if fault is not None:

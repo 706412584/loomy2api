@@ -427,10 +427,9 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(img["body"]["response_format"], "url")
         self.assertEqual(img["body"]["n"], 1)
 
-    def test_video_models_report_text_output(self):
-        """The upstream advertises seedance as video, but it answers with a
-        text screenplay — the catalogue must not offer a capability that does
-        not exist, and must keep the upstream claim aside."""
+    def test_video_models_are_hidden_from_catalogue(self):
+        """seedance ids are closed upstream ("该模型暂未开放") — the advertised
+        catalogue must leave them out rather than offer an unusable model."""
         self.upstream.models_payload = {
             "object": "list",
             "data": [
@@ -442,14 +441,8 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         }
         self.gateway.refresh_models()
         by_id = {m["id"]: m for m in self.gateway.catalogue()}
-        seedance = by_id["seedance-2-5"]
-        self.assertEqual(seedance["capabilities"]["output_modalities"], ["text"])
-        self.assertEqual(seedance["capabilities"]["declared_output_modalities"],
-                         ["video"])
-        self.assertIn("note", seedance["capabilities"])
-        # untouched models keep their declared modalities
-        self.assertEqual(by_id["fake-model"]["capabilities"]["output_modalities"],
-                         ["text"])
+        self.assertNotIn("seedance-2-5", by_id)
+        self.assertIn("fake-model", by_id)
 
     def test_video_model_prefers_configured_accounts(self):
         """A request for a video id must go to config.video_accounts first."""

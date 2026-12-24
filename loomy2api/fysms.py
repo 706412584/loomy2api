@@ -95,6 +95,9 @@ def read_captcha(image: str) -> str:
 class FysmsClient:
     """一个登录后的接码会话。线程不安全，按需创建、用完即弃。"""
 
+    #: fysms 只有收到验证码时才真正扣费（取号只冻结）。
+    FEE_ON_CODE = True
+
     def __init__(self, username: str, password: str, *, timeout: float = 30,
                  base: str = FYSMS_API, channel_id: int = CHANNEL_ID):
         self.username = str(username or "").strip()

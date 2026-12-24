@@ -340,6 +340,36 @@ class TestRegisterBatch(unittest.TestCase):
         self.assertEqual(summary["failed"], 1)
         self.assertIn("验证码", summary["results"][0]["error"])
 
+    def test_downgraded_account_is_not_stored(self):
+        """入库前检测：只有免费模型的降级号不入池、不写 accounts.json。"""
+        self.upstream.models_payload = {
+            "object": "list",
+            "data": [{"id": "spark-x2.6-low"}, {"id": "spark-x2.6-4b"}],
+        }
+        gw = self._gateway()
+        summary = register_batch(gw, 1, username=self.fake.username,
+                                 password=self.fake.password, max_wait=5)
+        self.assertEqual(summary["done"], 0)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["downgraded"], 1)
+        row = summary["results"][0]
+        self.assertTrue(row["downgraded"])
+        self.assertEqual(row["stage"], "downgraded")
+        self.assertIn("降级号", row["error"])
+        self.assertIn("不入库", row["error"])
+        self.assertIsNone(gw.pool.get("13800000111"))
+        saved = json.loads((self.dir / "accounts.json").read_text(encoding="utf-8"))
+        self.assertNotIn("13800000111",
+                         [a.get("name") for a in saved.get("accounts", [])])
+
+    def test_kept_account_records_probed_models(self):
+        """正常号入库时同时记下模型列表，不必等下一轮探测。"""
+        gw = self._gateway()
+        register_batch(gw, 1, username=self.fake.username,
+                       password=self.fake.password, max_wait=5)
+        acc = gw.pool.get("13800000111")
+        self.assertEqual(acc.models, ("fake-model",))
+
     def test_timeout_releases_the_order(self):
         self.fake.sms = "1"          # the platform's "nothing yet" marker
         gw = self._gateway()
