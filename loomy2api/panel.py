@@ -35,7 +35,7 @@ from . import constants as C
 from .account import Account, AccountError
 from .model_events import is_free
 from .pool import PoolError
-from .upstream import UpstreamError
+from .upstream import UpstreamError, device_id_header
 
 __all__ = ["Panel"]
 
@@ -263,6 +263,11 @@ class Panel:
                 "stream_progress_stall_seconds": self.gw.cfg.get(
                     "stream_progress_stall_seconds"),
                 "stream_stall_seconds": self.gw.cfg.get("stream_stall_seconds"),
+                "stream_open_timeout": self.gw.cfg.get("stream_open_timeout"),
+                "stream_open_max_seconds": self.gw.cfg.get("stream_open_max_seconds"),
+                "stream_ping_interval": self.gw.cfg.get("stream_ping_interval"),
+                "team_probe_minutes": self.gw.cfg.get("team_probe_minutes"),
+                "loomy_version": self.gw.cfg.get("loomy_version"),
                 "session_renew_before_days": self.gw.cfg.get("session_renew_before_days"),
                 "password_set_before_days": self.gw.cfg.get("password_set_before_days"),
                 "auto_set_password": bool(self.gw.cfg.get("auto_set_password", True)),
@@ -1015,12 +1020,32 @@ class Panel:
         return {"ok": True, "name": acc.name, "state": self.state()}
 
     def remove_account(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        name = str(payload.get("name") or "").strip()
-        removed = self.pool.remove_account(name)
+        """Delete one account (``name``) or a batch (``names``)."""
+        raw = payload.get("names") if "names" in payload else [payload.get("name")]
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise PoolError("names 必须是账号名数组")
+        names = list(dict.fromkeys(str(n).strip() for n in raw
+                                   if str(n or "").strip()))
+        if not names:
+            raise PoolError("至少选择一个账号")
+        existing = {a.name for a in self.pool.accounts}
+        removed = [n for n in names if n in existing]
+        missing = [n for n in names if n not in existing]
+        if removed:
+            self.pool.remove_accounts(removed)
         if not removed:
-            raise PoolError(f"没有名为 {name} 的账号 / no such account: {name}")
-        self.log(f"[panel] 已删除账号 {name}")
-        return {"ok": True, "removed": name, "state": self.state()}
+            raise PoolError(f"没有可删除的账号 / no such account: {', '.join(missing)}")
+        self.log(f"[panel] 已删除 {len(removed)} 个账号：{', '.join(removed)}")
+        return {
+            "ok": True,
+            "removed": removed[0] if len(removed) == 1 else removed,
+            "removed_names": removed,
+            "missing": missing,
+            "total": len(removed),
+            "state": self.state(),
+        }
 
     def check_accounts(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Health-check (and repair) the pool; ``force`` re-logs everyone.
@@ -1099,6 +1124,72 @@ class Panel:
             self.pool.client.ensure_identity(acc)
             self.pool.save(force=True)
         return {"ok": True, "name": name, "identity": acc.identity_view(),
+                "state": self.state()}
+
+    def team(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Inspect / switch an account's team context.
+
+        ``action="refresh"`` re-reads ``GET /user/identity``.
+        ``action="switch"`` calls ``POST /user/current-team`` (``team_id``
+        empty = back to personal), then re-reads the identity and team balance.
+        """
+        name = str(payload.get("name") or "").strip()
+        action = str(payload.get("action") or "refresh").strip().lower()
+        if action not in ("refresh", "switch"):
+            raise PoolError(f"未知团队操作 / unknown action: {action}")
+        acc = self._resolve_account(name)
+        if not acc.session:
+            raise PoolError(f"账号 {acc.name} 没有可用的 session，请先续期")
+        if action == "switch":
+            team_id = str(payload.get("team_id") or "").strip()
+            if team_id:
+                known = {str(t.get("teamId") or "")
+                         for t in (acc.team_identity or {}).get("teams") or []}
+                if not known:
+                    try:
+                        data = self._with_session(
+                            acc, lambda s: self.gw.models_client.user_identity(
+                                s, proxy=acc.proxy))
+                    except UpstreamError as exc:
+                        raise PoolError(f"读取团队身份失败：{exc}") from exc
+                    self.pool.record_team_identity(acc, data)
+                    known = {str(t.get("teamId") or "")
+                             for t in acc.team_identity.get("teams") or []}
+                if team_id not in known:
+                    raise PoolError(f"账号 {acc.name} 不在团队 {team_id} 中")
+            try:
+                self._with_session(
+                    acc, lambda s: self.gw.models_client.set_current_team(
+                        s, team_id, proxy=acc.proxy))
+            except UpstreamError as exc:
+                raise PoolError(f"切换团队失败：{exc}") from exc
+            # A team with no balance answers 402 and put the account into a
+            # quota cooldown; switching away from it should make it usable
+            # again right away (the next real call re-checks the balance).
+            acc.clear_cooldown(quota=True)
+            acc.last_error = ""
+            self.log(f"[panel] {acc.name} 切换当前团队 → "
+                     f"{team_id or '个人账号'}")
+        try:
+            data = self._with_session(
+                acc, lambda s: self.gw.models_client.user_identity(
+                    s, proxy=acc.proxy))
+        except UpstreamError as exc:
+            acc.team_error = str(exc)[:200]
+            self.pool.save(force=True)
+            raise PoolError(f"读取团队身份失败：{exc}") from exc
+        self.pool.record_team_identity(acc, data)
+        if acc.team_identity.get("currentTeamId"):
+            try:
+                acc.team_balance = self._with_session(
+                    acc, lambda s: self.gw.models_client.team_points_balance(
+                        s, proxy=acc.proxy))
+            except UpstreamError as exc:
+                acc.team_balance = {"error": str(exc)[:200]}
+        else:
+            acc.team_balance = {}
+        self.pool.save(force=True)
+        return {"ok": True, "name": acc.name, "team": acc.team_view(),
                 "state": self.state()}
 
     def models(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1209,8 +1300,9 @@ class Panel:
         started = time.time()
         try:
             conn, resp = self.gw.models_client.stream(
-                session, "chat/completions", req, proxy=acc.proxy,
-                timeout=timeout)
+                session, "chat/completions", req,
+                extra_headers=device_id_header(acc.identity),
+                proxy=acc.proxy, timeout=timeout)
         except Exception as exc:                         # noqa: BLE001
             return {"ok": False, "model": model, "stream": True,
                     "error": f"连接失败：{exc}"}

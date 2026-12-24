@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import select
 import socket
 import threading
 import time
@@ -20,8 +21,8 @@ from .model_events import is_free
 from . import anthropic as anth
 from .panel import Panel
 from .pool import AccountPool, PoolError
-from .upstream import (ModelGateway, business_error_status, human_usage,
-                       sse_usage)
+from .upstream import (ModelGateway, business_error_status, device_id_header,
+                       human_usage, sse_usage)
 
 __all__ = ["AlreadyRunning", "Gateway", "InstanceLock", "serve"]
 
@@ -33,6 +34,34 @@ class StreamStalled(Exception):
         super().__init__(f"upstream stream stalled for {seconds:.0f}s ({kind})")
         self.seconds = seconds
         self.kind = kind
+
+
+def _payload_text(payload: Dict[str, Any]) -> str:
+    try:
+        return json.dumps({
+            "messages": payload.get("messages") or [],
+            "tools": payload.get("tools") or [],
+        }, ensure_ascii=False)
+    except Exception:                                   # noqa: BLE001
+        return ""
+
+
+def _estimate_prompt_tokens(payload: Dict[str, Any]) -> int:
+    return max(1, len(_payload_text(payload)) // 4)
+
+
+def _stream_open_budget(payload: Dict[str, Any], cfg) -> float:
+    """Seconds allowed for connect + upload + upstream response headers.
+
+    Small prompts fail over quickly (20s); a large prompt legitimately spends
+    longer in prefill, so the budget grows with the estimated input size up to
+    ``stream_open_max_seconds``.  After the headers arrive the stream itself
+    is governed by ``stream_progress_stall_seconds`` instead.
+    """
+    base = float(cfg.get("stream_open_timeout") or 20)
+    cap = float(cfg.get("stream_open_max_seconds") or 180)
+    est_tokens = _estimate_prompt_tokens(payload)
+    return min(cap, base + est_tokens / 300.0)
 
 
 def _stream_socket(resp, conn=None):
@@ -200,9 +229,19 @@ class Gateway:
             # video) but they are closed — every call answers 404 "该模型暂未
             # 开放".  Keep them out of the advertised catalogue so clients do
             # not offer a model that cannot serve; a direct call by id still
-            # goes through ``preferred_accounts`` below.
+            # goes through ``preferred_accounts`` below.  The output modality
+            # is also a reliable signal (the upstream has marked seedance's
+            # type as "chat"): drop video-only entries even if the id list
+            # misses a future rename.
+            def _video_only(model: Dict[str, Any]) -> bool:
+                caps = model.get("capabilities") or {}
+                outs = caps.get("output_modalities")
+                return (isinstance(outs, list) and bool(outs)
+                        and "text" not in outs and "image" not in outs)
+
             data = sorted((m for m in union.values()
-                           if str(m.get("id") or "") not in C.VIDEO_MODEL_IDS),
+                           if str(m.get("id") or "") not in C.VIDEO_MODEL_IDS
+                           and not _video_only(m)),
                           key=lambda m: str(m.get("id") or ""))
             with self._models_lock:
                 if data:
@@ -482,28 +521,91 @@ class Handler(BaseHTTPRequestHandler):
                     last_progress: float = 0.0) -> bytes:
         """Read one chunk, aborting if the upstream makes no progress.
 
-        ``http.client`` cannot resume a read after a socket timeout, so the
-        budget is applied as the socket timeout itself rather than by polling:
-        a timeout means the upstream really went silent, and the caller
-        abandons the connection (retrying when nothing was sent yet).
+        While the upstream is silent (waiting for the first token of a slow
+        prefill / long reasoning) an SSE comment ``: ping`` is written to the
+        client every ``stream_ping_interval`` seconds, so the client and any
+        proxy in between see bytes instead of an idle connection.
 
-        ``progress_seconds`` bounds the *total* time without any progress.  A
-        reasoning model that keeps streaming deltas is making progress even
-        though it has not emitted an answer yet, so the deadline is only hit
-        when **nothing at all** arrives — a genuine stall.  ``last_progress``
-        is the timestamp of the previous byte, so the caller's budget spans
-        the whole progress gap rather than just one read.
+        The wait uses ``select`` + a non-blocking ``peek`` rather than a short
+        socket timeout: CPython's buffered reader is poisoned by a timed-out
+        read (later reads raise ``OSError: cannot read from timed out object``)
+        and the bytes that arrived at the timeout instant are lost.
+        ``progress_seconds`` bounds the *total* time without any progress — a
+        reasoning model that keeps streaming deltas is making progress.
         """
-        if last_progress and progress_seconds:
-            idle = time.time() - last_progress
-            if idle > progress_seconds:
-                raise StreamStalled(idle, "no-progress")
+        deadline = ((last_progress or time.time()) + progress_seconds
+                    if progress_seconds else 0.0)
+        if deadline and time.time() > deadline:
+            raise StreamStalled(time.time() - (last_progress or time.time()),
+                                "no-progress")
         sock = _stream_socket(resp, conn)
         if sock is not None:
+            budget = progress_seconds or 180
             try:
-                sock.settimeout(progress_seconds or 180)
+                sock.settimeout(budget)
             except OSError:
                 pass
+            ping_interval = float(self.gateway.cfg.get("stream_ping_interval") or 0)
+            while True:
+                # Buffered bytes are invisible to select(); peek without
+                # blocking first.
+                has_buffered = False
+                fp = getattr(resp, "fp", None)
+                if fp is not None and hasattr(fp, "peek"):
+                    try:
+                        sock.settimeout(0)
+                        has_buffered = bool(fp.peek(1))
+                    except Exception:                   # noqa: BLE001
+                        has_buffered = False
+                    finally:
+                        try:
+                            sock.settimeout(budget)
+                        except OSError:
+                            pass
+                if has_buffered:
+                    try:
+                        read1 = getattr(resp, "read1", None)
+                        return (read1(4096) if read1 is not None
+                                else resp.read(4096))
+                    except socket.timeout as exc:
+                        raise StreamStalled(budget, "no-progress") from exc
+                    except (OSError, ValueError) as exc:
+                        raise StreamStalled(
+                            time.time() - (last_progress or time.time()),
+                            f"io:{exc}") from exc
+                if deadline and time.time() > deadline:
+                    raise StreamStalled(
+                        time.time() - (last_progress or time.time()),
+                        "no-progress")
+                wait = ping_interval if ping_interval > 0 else 1.0
+                if deadline:
+                    wait = min(wait, max(0.05, deadline - time.time()))
+                try:
+                    readable, _, _ = select.select([sock], [], [], wait)
+                except Exception:                       # noqa: BLE001
+                    readable = []
+                if readable:
+                    try:
+                        read1 = getattr(resp, "read1", None)
+                        return (read1(4096) if read1 is not None
+                                else resp.read(4096))
+                    except socket.timeout as exc:
+                        raise StreamStalled(budget, "no-progress") from exc
+                    except (OSError, ValueError) as exc:
+                        raise StreamStalled(
+                            time.time() - (last_progress or time.time()),
+                            f"io:{exc}") from exc
+                if deadline and time.time() > deadline:
+                    raise StreamStalled(
+                        time.time() - (last_progress or time.time()),
+                        "no-progress")
+                if ping_interval > 0:
+                    try:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                        raise ConnectionResetError("client disconnected") from exc
+        # Fallback when the socket cannot be inspected (e.g. test doubles).
         try:
             read1 = getattr(resp, "read1", None)
             if read1 is not None:
@@ -725,6 +827,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, f"未知路径 / unknown path: {self.path}")
         except PoolError as exc:
             return self._error(503, str(exc), "account_pool_error")
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
+            self.gateway.log(f"[warn] GET {self.path}: client disconnected ({exc})")
+            return
         except Exception as exc:                        # noqa: BLE001
             self.gateway.log(f"[error] GET {self.path}: {exc}\n{traceback.format_exc()}")
             return self._error(502, f"上游调用失败 / upstream failure: {exc}", "upstream_error")
@@ -753,6 +858,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, str(exc))
         except PoolError as exc:
             return self._error(400, str(exc), "account_pool_error")
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
+            self.gateway.log(f"[warn] POST {self.path}: client disconnected ({exc})")
+            return
         except Exception as exc:                        # noqa: BLE001
             self.gateway.log(f"[error] POST {self.path}: {exc}\n{traceback.format_exc()}")
             try:
@@ -799,6 +907,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/panel/accounts/refresh-models": panel.refresh_account_models,
             "/api/panel/accounts/test-model": panel.test_account_model,
             "/api/panel/accounts/identity": panel.identity,
+            "/api/panel/accounts/team": panel.team,
             "/api/panel/refresh": lambda _p: panel.refresh(_p),
             "/api/panel/config": panel.update_config,
             "/api/panel/export": lambda _p: panel.export_accounts(),
@@ -881,6 +990,7 @@ class Handler(BaseHTTPRequestHandler):
             extra = {"X-Loomy-Request-Purpose": "kb.embed"}
         requested_model = str(body.get("model") or "")
         acc = gw.pool.acquire(model=requested_model)
+        extra = {**(extra or {}), **device_id_header(acc.identity)}
         status, headers, data = gw.models_client.call(acc.session, suffix, body,
                                                       extra_headers=extra,
                                                       proxy=acc.proxy)
@@ -943,7 +1053,9 @@ class Handler(BaseHTTPRequestHandler):
             tried.append(acc.name)
             try:
                 status, headers, data = gw.models_client.call(
-                    acc.session, "images/generations", body, extra_headers=extra,
+                    acc.session, "images/generations", body,
+                    extra_headers={**(extra or {}),
+                                   **device_id_header(acc.identity)},
                     proxy=acc.proxy)
             except Exception as exc:                    # noqa: BLE001
                 gw.log(f"[images] {acc.name} 请求异常：{exc}")
@@ -1075,7 +1187,9 @@ class Handler(BaseHTTPRequestHandler):
             tried.append(acc.name)
             started = time.time()
             status, _hdrs, data = gw.models_client.call(
-                acc.session, "chat/completions", req, extra, proxy=acc.proxy)
+                acc.session, "chat/completions", req,
+                {**(extra or {}), **device_id_header(acc.identity)},
+                proxy=acc.proxy)
             if status == 200:
                 # 200 + business envelope = a dead session, not a completion
                 fault = business_error_status(data)
@@ -1205,6 +1319,7 @@ class Handler(BaseHTTPRequestHandler):
         upstream_faults = 0
         fault_limit = int(gw.cfg.get("upstream_fault_retries") or 0)
         last_fault: Optional[Tuple[int, bytes]] = None
+        open_budget = _stream_open_budget(req, gw.cfg)
 
         for attempt in range(int(gw.cfg.get("max_retries") or 0) + 1):
             try:
@@ -1224,8 +1339,20 @@ class Handler(BaseHTTPRequestHandler):
                     return None, None, _ContentRejected(*last_fault)
                 return None, None, resp
             tried.append(acc.name)
-            conn, resp = gw.models_client.stream(acc.session, "chat/completions",
-                                                 req, extra, proxy=acc.proxy)
+            try:
+                conn, resp = gw.models_client.stream(
+                    acc.session, "chat/completions", req,
+                    {**(extra or {}), **device_id_header(acc.identity)},
+                    proxy=acc.proxy, first_timeout=open_budget)
+            except Exception as exc:                    # noqa: BLE001
+                # Connect / upload / response-header wait exceeded the budget
+                # (or the connection died before the upstream answered).
+                # Another account may answer; the account itself is fine.
+                gw.log(f"[{log_tag}] {acc.name} {model} 流连接异常：{exc}"
+                       f" → 换账号重试")
+                conn = resp = None
+                last_fault = (504, str(exc).encode("utf-8", "replace"))
+                continue
             if resp.status == 200:
                 # A dead session still answers 200 — with a JSON business
                 # envelope and no SSE at all.  Returning it as a stream is what
@@ -1356,14 +1483,26 @@ class Handler(BaseHTTPRequestHandler):
             started = time.time()
             first = attempt == 0
             if first:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.close_connection = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.close_connection = True
+                    # An immediate SSE comment gives the client bytes while the
+                    # upstream is still in prefill / long reasoning.
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    gw.log(f"[call] {acc.name} {model} client disconnected before headers")
+                    try:
+                        conn.close()
+                    except Exception:                   # noqa: BLE001
+                        pass
+                    return
 
             saw_content = False          # any text/tool/reasoning forwarded
             saw_done = False             # upstream sent [DONE]
@@ -1583,8 +1722,9 @@ class Handler(BaseHTTPRequestHandler):
                 break
             tried.append(acc.name)
             started = time.time()
-            status, _h, data = gw.models_client.call(acc.session, "chat/completions",
-                                                      payload, proxy=acc.proxy)
+            status, _h, data = gw.models_client.call(
+                acc.session, "chat/completions", payload,
+                extra_headers=device_id_header(acc.identity), proxy=acc.proxy)
             if status == 200:
                 fault = business_error_status(data)
                 if fault is not None:
@@ -1682,6 +1822,37 @@ class Handler(BaseHTTPRequestHandler):
                 .encode("utf-8"))
             self.wfile.flush()
 
+        # A big prompt can spend minutes in prefill before the upstream sends
+        # its response headers.  Flushing our 200 + SSE comment up front keeps
+        # the client/proxy alive; errors then arrive as an SSE error event
+        # (the HTTP status is already 200 on this path).
+        early = _estimate_prompt_tokens(payload) >= int(
+            gw.cfg.get("stream_early_flush_min_tokens") or 12000)
+        headers_sent = False
+
+        def send_headers() -> bool:
+            nonlocal headers_sent
+            if headers_sent:
+                return True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+            headers_sent = True
+            return True
+
+        if early and not send_headers():
+            gw.log(f"[messages] {model} client disconnected before upstream")
+            return
+
         for attempt in range(attempts):
             body = dict(payload)
             if disable_thinking:
@@ -1693,14 +1864,30 @@ class Handler(BaseHTTPRequestHandler):
                 body, None, log_tag="messages", exclude=tuple(failed_accounts),
                 pool_error=pool_error, prefer=tuple(gw.preferred_accounts(model)))
             if acc is None:
-                if attempt > 0:
+                if attempt > 0 or early:
                     # the SSE response is already open; a JSON error appended
                     # to it would corrupt the stream.  Open the message first
                     # so the error lands inside a well-formed message.
+                    reason = "all accounts failed"
+                    if resp is not None:
+                        try:
+                            data = resp.read()
+                        except Exception:               # noqa: BLE001
+                            data = b""
+                        try:
+                            resp.close()
+                        except Exception:               # noqa: BLE001
+                            pass
+                        reason = (f"upstream HTTP {resp.status}: "
+                                  + data[:300].decode("utf-8", "replace"))
+                    elif pool_error:
+                        reason = pool_error[0]
+                    self._log_giveup("messages-stream", model,
+                                     getattr(resp, "status", 0) or 200,
+                                     attempts, reason)
                     for event, data in anth.StreamTranslator(model).start():
                         emit(event, data)
-                    self._log_giveup("messages-stream", model, 200, attempts)
-                    self._terminate_anthropic("all accounts failed")
+                    self._terminate_anthropic(reason)
                     return
                 if resp is None:
                     if pool_error:
@@ -1732,14 +1919,13 @@ class Handler(BaseHTTPRequestHandler):
 
             translator = anth.StreamTranslator(model)
             started = time.time()
-            if attempt == 0:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.close_connection = True
+            if not send_headers():
+                gw.log(f"[messages] {acc.name} {model} client disconnected before headers")
+                try:
+                    conn.close()
+                except Exception:                   # noqa: BLE001
+                    pass
+                return
 
             buffer = b""
             saw_content = False

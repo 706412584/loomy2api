@@ -495,9 +495,67 @@ class TestPanelWrites(PanelHarness, unittest.TestCase):
         saved = json.loads((self.dir / "accounts.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["accounts"], [])
 
+    def test_remove_accounts_batch(self):
+        self.gateway.pool.add_account("b", loginid="13800000002", session="s2")
+        _s, payload = self.post("/api/panel/accounts/remove",
+                                {"names": ["a", "b"]})
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(set(payload["removed_names"]), {"a", "b"})
+        self.assertIsNone(self.gateway.pool.get("a"))
+        self.assertIsNone(self.gateway.pool.get("b"))
+        saved = json.loads((self.dir / "accounts.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["accounts"], [])
+
     def test_remove_unknown_account_is_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.post("/api/panel/accounts/remove", {"name": "nope"})
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_team_refresh_and_switch(self):
+        _s, state = self.get_json("/api/panel/state")
+        acc_view = next(a for a in state["accounts"] if a["name"] == "a")
+        self.assertFalse(acc_view["team"]["known"])
+
+        status, payload = self.post("/api/panel/accounts/team",
+                                    {"name": "a", "action": "refresh"})
+        self.assertEqual(status, 200)
+        team = payload["team"]
+        self.assertTrue(team["known"])
+        self.assertFalse(team["in_team"])
+        self.assertEqual(team["teams"][0]["team_id"], "tm_1")
+        call = [c for c in self.upstream.calls
+                if c["path"].endswith("/user/identity")][-1]
+        self.assertEqual(call["headers"].get("X-Loomy-Client"),
+                         "loomy-desktop/2.0.2")
+
+        status, payload = self.post("/api/panel/accounts/team",
+                                    {"name": "a", "action": "switch",
+                                     "team_id": "tm_1"})
+        self.assertEqual(status, 200)
+        team = payload["team"]
+        self.assertTrue(team["in_team"])
+        self.assertEqual(team["current_team_id"], "tm_1")
+        self.assertEqual(team["current_team_name"], "team-one")
+        self.assertEqual(team["balance"].get("currentBalance"), 0)
+        self.assertEqual(self.upstream.team_calls[-1]["team_id"], "tm_1")
+
+        acc = self.gateway.pool.get("a")
+        acc.cooldown_until = time.time() + 3600
+        acc.cooldown_reason = "quota"
+        status, payload = self.post("/api/panel/accounts/team",
+                                    {"name": "a", "action": "switch",
+                                     "team_id": ""})
+        self.assertFalse(payload["team"]["in_team"])
+        self.assertEqual(self.upstream.team_calls[-1]["team_id"], "")
+        self.assertFalse(acc.in_cooldown)
+
+    def test_team_switch_to_unknown_team_is_rejected(self):
+        self.post("/api/panel/accounts/team", {"name": "a", "action": "refresh"})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/panel/accounts/team",
+                      {"name": "a", "action": "switch",
+                       "team_id": "tm_missing"})
         self.assertEqual(ctx.exception.code, 400)
 
     def test_unknown_panel_endpoint_404(self):

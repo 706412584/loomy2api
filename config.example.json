@@ -12,14 +12,14 @@
   "access_key_id": "",
   "access_key_secret": "",
 
-  "loomy_version": "0.9.39",
+  "loomy_version": "2.0.2",
   "_proxy": "Global egress proxy; empty = direct. Per-account 'proxy' in accounts.json overrides it. Supports http://user:pass@host:port.",
   "proxy": "",
 
   "_api_keys": "empty list = the gateway needs no key. Set e.g. [\"sk-abc\"] to require Bearer/x-api-key.",
   "api_keys": [],
 
-  "default_model": "deepseek-v4-flash-0731",
+  "default_model": "deepseek-v4.1-flash-1214",
   "_models": "Upstream model ids are used verbatim — no alias table. See GET /v1/models for the catalogue.",
 
   "timeout": 1200,

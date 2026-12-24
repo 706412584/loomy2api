@@ -106,12 +106,18 @@ def request(url: str, *, method: str = "GET", headers: Optional[dict] = None,
 
 def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = None,
                 body: Optional[bytes] = None, timeout: float = 1200,
-                proxy: str = ""):
+                proxy: str = "", first_timeout: Optional[float] = None):
     """Open a connection without consuming the body → ``(conn, response)``.
 
-    The caller owns both objects and must close the connection.
+    ``first_timeout`` bounds the wait for the upstream *response headers*
+    (connect + upload + header wait).  Once the headers arrive the socket
+    timeout is restored to ``timeout`` for the steady-state stream read, so a
+    slow prefill / reasoning model is not cut off after the connection was
+    accepted.  The caller owns both objects and must close the connection.
     """
-    conn = _connect(url, timeout, proxy)
+    header_timeout = (float(first_timeout) if first_timeout is not None
+                      else float(timeout))
+    conn = _connect(url, header_timeout, proxy)
     try:
         conn.request(method, _request_target(url, conn), body=body,
                      headers=_merged_headers(headers, conn))
@@ -119,6 +125,15 @@ def open_stream(url: str, *, method: str = "POST", headers: Optional[dict] = Non
     except Exception:
         conn.close()
         raise
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        raw = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        sock = raw
+    if sock is not None:
+        try:
+            sock.settimeout(float(timeout))
+        except OSError:
+            pass
     return conn, resp
 
 

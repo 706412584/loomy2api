@@ -123,3 +123,34 @@ export function getLoomyVersion() {
   - `electron/__tests__/request-headers.test.js` —— 字段格式实测断言
 
 是否动手、动哪些，由项目负责人决定。本报告仅列出调查结论。
+
+## 9. 2026-12-25 更新：对齐客户端 2.0.2
+
+> 客户端 2.0.2（2026-12-11 发布）已替换 0.9.39：
+> `https://static-res.xfinfr.com/loomy/win/Loomy-2.0.2-win-x64.zip`
+> （`app.asar` 内 `package.json` version = `2.0.2`，
+> `resources/loomy-release.json`：`authProtocol: "workspace"`、
+> `workspaceBaseUrl: "https://loomy.xunfei.cn"`、
+> `modelBaseUrl: "https://loomyad.xunfei.cn/api/v1"`）。
+
+2.0.2 的协议面变化（实测解包）：
+
+| 项 | 0.9.39 | 2.0.2 |
+|---|---|---|
+| 账号服务 | `account.xfinfr.com` 密码/短信登录 | 官网 workspace 登录（`loomy.xunfei.cn/api/workspace/*`，浏览器授权） |
+| 模型网关 | `loomyad.xunfei.cn/api/v1` | 同左（未变） |
+| 客户端标记 | `loomy-version: 0.9.39` | 不再发 `loomy-version`；workspace 请求带 `X-Loomy-Client: loomy-desktop/2.0.2` |
+| 设备指纹 | `devid: web`、`ua: Loomy\|Desktop\|Electron\|macOS` | `devid: web`、`ua: Loomy\|Desktop\|Electron\|Windows`（按平台取 Windows/macOS/Linux）、`modelid: Web`、`version: 1.0.0` |
+| 模型请求头 | `traceparent`/`ChatId`/`MsgId`/`TurnId`/`X-Loomy-Request-Purpose` | 同左 + `X-Loomy-Device-ID`（来自 model-session/设备 ID） |
+| 团队接口 | — | `GET /api/workspace/team-identity`、`POST /api/workspace/current-team`（旧 `loomyad` 的 `/user/identity`、`/user/current-team` 仍可用） |
+
+**已对齐**（2026-12-25）：
+- `DEFAULT_LOOMY_VERSION = "2.0.2"`，`config.json` 同步；
+- `CLIENT_UA = "Loomy|Desktop|Electron|Windows"`，加载旧账号时把 identity 里的
+  macOS UA 就地迁移为 Windows（`devid` / `campus_device_id` 不变）；
+- chat / images / embeddings 请求带 `X-Loomy-Device-ID`（取自账号 identity 的 `devid`）；
+- 团队身份接口带 `X-Loomy-Client: loomy-desktop/<version>`；
+- 账号池新增团队身份探测（`/user/identity`）、面板展示个人/团队并提供切换按钮。
+
+**未迁移**：密码登录仍走旧的 `account.xfinfr.com` 账号服务（实测仍可用，现有
+14 天 session 也仍被模型网关接受）；2.0.2 的官网 workspace 登录/授权流程未接入。

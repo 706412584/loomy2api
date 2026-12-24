@@ -84,6 +84,19 @@ DEFAULTS: Dict[str, Any] = {
     "stream_progress_stall_seconds": 600,
     #: Fallback for the value above (older configs only carry this one).
     "stream_stall_seconds": 180,
+    #: Budget for opening a stream (connect + upload + wait for upstream
+    #: response headers).  Scaled by prompt size up to the max: a big prompt
+    #: legitimately takes longer in prefill, while a small one should fail
+    #: over to another account quickly instead of hanging the client.
+    "stream_open_timeout": 20,
+    "stream_open_max_seconds": 180,
+    #: Send an SSE comment (``: ping``) to the client this often while the
+    #: upstream is silent (waiting for the first token / between chunks).
+    "stream_ping_interval": 15,
+    #: Prompts at/above this estimated size flush the SSE response headers
+    #: before the upstream answers, so a long prefill cannot make the client
+    #: time out waiting for headers.  Errors then arrive as SSE error events.
+    "stream_early_flush_min_tokens": 12000,
     "cooldown_seconds": 300,
     #: HTTP 429（上游「模型服务当前繁忙」）的单独冷却时间：只是短暂限流，
     #: 用 30 秒而不是通用的 5 分钟。
@@ -144,6 +157,10 @@ DEFAULTS: Dict[str, Any] = {
     #: recovered accounts would never come back and newly downgraded ones
     #: would keep taking paid work.  0 disables the periodic probe.
     "model_probe_minutes": 60,
+    #: Minutes between automatic team-identity probes.  0 disables it.
+    #: Team membership and the current team change without any traffic, so
+    #: the panel would otherwise show stale "personal/team" badges.
+    "team_probe_minutes": 60,
     "session_renew_before_days": 3,
     #: Upgrade a password-less account this many days before its session
     #: expires: set a password through the still-valid session, so it can

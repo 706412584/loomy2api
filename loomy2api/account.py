@@ -151,6 +151,17 @@ class Account:
     #: per-account device identity (devid / ua / campus device id / …)
     identity: Dict[str, Any] = field(default_factory=dict)
 
+    #: Cached upstream team identity (``GET /user/identity``):
+    #: ``{currentTeamId, isInternal, teams: [{teamId, name, role, status}]}``.
+    #: Empty means "not probed yet" — the panel shows "未知", not "个人".
+    team_identity: Dict[str, Any] = field(default_factory=dict)
+    team_checked_at: int = 0
+    #: Last team-identity probe error (kept in memory, not persisted).
+    team_error: str = ""
+    #: Last team points balance snapshot (``/team-points/balance``), only
+    #: meaningful while ``currentTeamId`` is set.
+    team_balance: Dict[str, Any] = field(default_factory=dict)
+
     #: Invitation state, cached from ``points/first-login`` / activation.
     #: ``None`` means "not known yet" (never queried) — the UI shows "未知"
     #: rather than claiming the account is unactivated.
@@ -271,6 +282,13 @@ class Account:
     def from_dict(cls, raw: Dict[str, Any], index: int = 0) -> "Account":
         name = str(raw.get("name") or raw.get("loginid") or f"account{index + 1}")
         identity = raw.get("identity")
+        identity = dict(identity) if isinstance(identity, dict) else {}
+        # Identities created before the 2.0.2 client alignment carry the old
+        # macOS UA string.  Refresh the UA in place (the devid / campus id are
+        # bound to the account and must not change).
+        if identity and identity.get("ua") != C.CLIENT_UA:
+            identity["ua"] = C.CLIENT_UA
+        team_identity = raw.get("teamIdentity") or raw.get("team_identity")
         return cls(
             name=name,
             loginid=str(raw.get("loginid") or raw.get("phone") or ""),
@@ -286,7 +304,11 @@ class Account:
                                      or raw.get("password_verified_at") or 0),
             password_repaired_at=int(raw.get("passwordRepairedAt") or 0),
             proxy=str(raw.get("proxy") or ""),
-            identity=dict(identity) if isinstance(identity, dict) else {},
+            identity=identity,
+            team_identity=(dict(team_identity)
+                           if isinstance(team_identity, dict) else {}),
+            team_checked_at=int(raw.get("teamCheckedAt")
+                                or raw.get("team_checked_at") or 0),
             activated=(raw.get("activated") if isinstance(raw.get("activated"), bool)
                        else None),
             applied_invitation_code=str(raw.get("appliedInvitationCode")
@@ -338,6 +360,10 @@ class Account:
             out["obtainedAt"] = self.obtained_at
         if self.identity:
             out["identity"] = self.identity
+        if self.team_identity:
+            out["teamIdentity"] = self.team_identity
+            if self.team_checked_at:
+                out["teamCheckedAt"] = self.team_checked_at
         # Cache the last known quota so a cold start (especially on mobile,
         # where the first panel load used to block on upstream calls) can
         # render immediately and only refresh what is actually stale.
@@ -389,6 +415,39 @@ class Account:
             "bound": bool(ident),
         }
 
+    def team_view(self) -> Dict[str, Any]:
+        """Team identity as shown in the panel (nothing secret in it)."""
+        ident = self.team_identity or {}
+        teams = []
+        for raw in ident.get("teams") or []:
+            if not isinstance(raw, dict):
+                continue
+            team_id = str(raw.get("teamId") or raw.get("team_id") or "")
+            if not team_id:
+                continue
+            teams.append({
+                "team_id": team_id,
+                "name": str(raw.get("name") or ""),
+                "description": str(raw.get("description") or ""),
+                "status": str(raw.get("status") or ""),
+                "role": str(raw.get("role") or ""),
+                "joined_at": raw.get("joinedAt") or raw.get("joined_at") or "",
+            })
+        current_id = str(ident.get("currentTeamId")
+                         or ident.get("current_team_id") or "")
+        current = next((t for t in teams if t["team_id"] == current_id), None)
+        return {
+            "known": bool(self.team_identity),
+            "in_team": bool(current_id),
+            "current_team_id": current_id,
+            "current_team_name": current["name"] if current else "",
+            "teams": teams,
+            "is_internal": bool(ident.get("isInternal")),
+            "checked_at": self.team_checked_at,
+            "error": self.team_error,
+            "balance": dict(self.team_balance or {}),
+        }
+
     def public_dict(self) -> Dict[str, Any]:
         """Status view without secrets (used by /admin/accounts)."""
         out = {
@@ -433,6 +492,7 @@ class Account:
             # show that one is set, not its password.
             "proxy": mask_proxy(self.proxy),
             "identity": self.identity_view(),
+            "team": self.team_view(),
         }
         return out
 

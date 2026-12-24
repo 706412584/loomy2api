@@ -6,6 +6,7 @@ import unittest
 
 from loomy2api import constants as C
 from loomy2api.account import Account, AccountClient, new_identity
+from loomy2api.upstream import device_id_header
 from tests.support import make_config
 
 
@@ -27,6 +28,13 @@ class TestNewIdentity(unittest.TestCase):
         """traceid must stay per-request, exactly like the real client."""
         self.assertNotIn("traceid", new_identity())
         self.assertNotIn("traceid", new_identity("client"))
+
+    def test_device_id_header_matches_the_2_0_2_client(self):
+        self.assertEqual(device_id_header({"devid": "web-0123456789abcdef"}),
+                         {"X-Loomy-Device-ID": "web-0123456789abcdef"})
+        self.assertEqual(device_id_header({"devid": "web"}), {"X-Loomy-Device-ID": "web"})
+        self.assertEqual(device_id_header({}), {})
+        self.assertEqual(device_id_header({"devid": "bad id!"}), {})
 
 
 class TestRequestEnvelope(unittest.TestCase):
@@ -103,6 +111,30 @@ class TestIdentityBinding(unittest.TestCase):
         view = Account(name="a").identity_view()
         self.assertFalse(view["bound"])
         self.assertEqual(view["devid"], "")
+
+    def test_legacy_macos_ua_is_aligned_with_the_2_0_2_client(self):
+        acc = Account.from_dict({
+            "name": "a",
+            "identity": {"devid": "web-0123456789abcdef",
+                         "ua": "Loomy|Desktop|Electron|macOS",
+                         "modelid": "Web", "version": "1.0.0",
+                         "campus_device_id": "loomy-campus-x"},
+        })
+        self.assertEqual(acc.identity["ua"], C.CLIENT_UA)
+        self.assertEqual(acc.identity["devid"], "web-0123456789abcdef")
+
+    def test_team_identity_view(self):
+        acc = Account(name="a")
+        self.assertFalse(acc.team_view()["known"])
+        acc.team_identity = {
+            "currentTeamId": "tm_1", "isInternal": False,
+            "teams": [{"teamId": "tm_1", "name": "team-one",
+                       "status": "active", "role": "owner"}],
+        }
+        view = acc.team_view()
+        self.assertTrue(view["known"])
+        self.assertTrue(view["in_team"])
+        self.assertEqual(view["current_team_name"], "team-one")
 
 
 if __name__ == "__main__":

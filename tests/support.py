@@ -154,6 +154,17 @@ class FakeUpstream:
         self.invite_codes: Dict[str, Any] = {}
         #: every ``/points/activation`` call seen, for assertions.
         self.activations: List[Dict[str, Any]] = []
+        #: team identity served by ``GET /user/identity`` and mutated by
+        #: ``POST /user/current-team`` (empty ``currentTeamId`` = personal).
+        self.team_identity: Dict[str, Any] = {
+            "isInternal": False,
+            "currentTeamId": "",
+            "teams": [{"teamId": "tm_1", "name": "team-one",
+                       "description": "", "status": "active",
+                       "role": "owner", "joinedAt": "2026-12-01T00:00:00Z"}],
+        }
+        self.team_balance: Dict[str, Any] = {"currentBalance": 0}
+        self.team_calls: List[Dict[str, Any]] = []
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port = 0
@@ -249,6 +260,18 @@ class FakeUpstream:
                     return fake._send_json(self, {
                         "code": "000000", "desc": "成功",
                         "data": dict(fake.quota, list=[])})
+                if path.endswith("/user/identity"):
+                    return fake._send_json(self, {
+                        "code": "000000", "desc": "成功",
+                        "data": fake.team_identity})
+                if path.endswith("/team-points/balance"):
+                    if not fake.team_identity.get("currentTeamId"):
+                        return fake._send_json(self, {
+                            "code": "100001", "desc": "当前未切换到团队",
+                            "data": {}})
+                    return fake._send_json(self, {
+                        "code": "000000", "desc": "成功",
+                        "data": fake.team_balance})
                 return fake._reject(self, 404, "not found")
 
             def do_POST(self):                          # noqa: N802
@@ -307,6 +330,18 @@ class FakeUpstream:
                                  "inviterReward": 0,
                                  "invitationCodes": fake.invite_codes.get(token, []),
                                  "alreadyProcessed": True}})
+                if path.endswith("/user/current-team"):
+                    team_id = str(body.get("teamId") or "")
+                    fake.team_calls.append({"token": token, "team_id": team_id})
+                    known = {str(t.get("teamId"))
+                             for t in fake.team_identity.get("teams") or []}
+                    if team_id and team_id not in known:
+                        return fake._send_json(self, {
+                            "code": "100003", "desc": "团队不存在", "data": {}})
+                    fake.team_identity["currentTeamId"] = team_id
+                    return fake._send_json(self, {
+                        "code": "000000", "desc": "成功",
+                        "data": {"currentTeamId": team_id}})
                 if path.endswith("/points/activation"):
                     code = str(body.get("inviteCode") or "")
                     fake.activations.append({"token": token, "code": code})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
@@ -12,7 +13,7 @@ from .httpc import json_body, open_stream, request as http_request
 from . import constants as C
 
 __all__ = ["ModelGateway", "UpstreamError", "build_model_headers",
-           "business_error_status"]
+           "business_error_status", "device_id_header"]
 
 
 class UpstreamError(RuntimeError):
@@ -100,6 +101,22 @@ def business_error_status(data: bytes) -> Optional[int]:
     if any(marker in text for marker in C.BANNED_MARKERS):
         return 403
     return 502
+
+
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$")
+
+
+def device_id_header(identity: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """``X-Loomy-Device-ID`` for official model requests (2.0.2 client).
+
+    The desktop client attaches its device id to every official-provider
+    call; our per-account ``devid`` has the same shape, so forward it.  An
+    invalid/missing id is simply omitted (the header is optional).
+    """
+    devid = str((identity or {}).get("devid") or "").strip()
+    if devid and _DEVICE_ID_RE.match(devid):
+        return {"X-Loomy-Device-ID": devid}
+    return {}
 
 
 def build_model_headers(session: str, *, version: str = "",
@@ -346,6 +363,58 @@ class ModelGateway:
             "ledger_total": data.get("total"),
         }
 
+    # -- team identity --------------------------------------------------
+
+    def _team_headers(self, session: str) -> Dict[str, str]:
+        """Headers for the workspace/team endpoints.
+
+        The 2.0.2 client identifies itself with ``X-Loomy-Client:
+        loomy-desktop/<version>`` on every workspace call.
+        """
+        version = str(self.cfg.get("loomy_version") or C.DEFAULT_LOOMY_VERSION)
+        return self._headers(session, {"X-Loomy-Client": f"loomy-desktop/{version}"})
+
+    def user_identity(self, session: str, proxy: str = "") -> Dict[str, Any]:
+        """``GET /user/identity`` → ``{currentTeamId, isInternal, teams}``."""
+        status, _h, data = http_request(
+            self._url("user/identity"), method="GET",
+            headers=self._team_headers(session), timeout=20,
+            proxy=self._egress(proxy))
+        if status != 200:
+            raise UpstreamError(f"/user/identity HTTP {status}: "
+                                f"{data[:200].decode('utf-8', 'replace')}", status)
+        payload = json.loads(data.decode("utf-8"))
+        _check_payload(status, payload, data, "/user/identity")
+        return payload.get("data") or {}
+
+    def set_current_team(self, session: str, team_id: str = "",
+                         proxy: str = "") -> Dict[str, Any]:
+        """``POST /user/current-team`` — ``{}`` switches back to personal."""
+        body = json.dumps({"teamId": team_id} if team_id else {}).encode("utf-8")
+        status, _h, data = http_request(
+            self._url("user/current-team"), method="POST",
+            headers=self._team_headers(session), body=body, timeout=20,
+            proxy=self._egress(proxy))
+        if status != 200:
+            raise UpstreamError(f"/user/current-team HTTP {status}: "
+                                f"{data[:200].decode('utf-8', 'replace')}", status)
+        payload = json.loads(data.decode("utf-8"))
+        _check_payload(status, payload, data, "/user/current-team")
+        return payload.get("data") or {}
+
+    def team_points_balance(self, session: str, proxy: str = "") -> Dict[str, Any]:
+        """``GET /team-points/balance`` — only valid while in a team."""
+        status, _h, data = http_request(
+            self._url("team-points/balance"), method="GET",
+            headers=self._team_headers(session), timeout=20,
+            proxy=self._egress(proxy))
+        if status != 200:
+            raise UpstreamError(f"/team-points/balance HTTP {status}: "
+                                f"{data[:200].decode('utf-8', 'replace')}", status)
+        payload = json.loads(data.decode("utf-8"))
+        _check_payload(status, payload, data, "/team-points/balance")
+        return payload.get("data") or {}
+
     def points_overview(self, session: str, proxy: str = "") -> Dict[str, Any]:
         """Daily grant + invitation/onboarding state (read-only).
 
@@ -516,7 +585,8 @@ class ModelGateway:
 
     def stream(self, session: str, suffix: str, payload: Dict[str, Any],
                extra_headers: Optional[Dict[str, str]] = None,
-               proxy: str = "", timeout: Optional[float] = None):
+               proxy: str = "", timeout: Optional[float] = None,
+               first_timeout: Optional[float] = None):
         chat = suffix == "chat/completions"
         if chat:
             payload = _sanitize_chat_payload(payload)
@@ -527,7 +597,8 @@ class ModelGateway:
             self._url(suffix), method="POST",
             headers=headers, body=body,
             timeout=float(timeout or self.cfg.get("timeout") or 1200),
-            proxy=self._egress(proxy))
+            proxy=self._egress(proxy),
+            first_timeout=first_timeout)
 
 
 def extract_usage(obj: Any) -> Dict[str, Any]:

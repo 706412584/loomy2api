@@ -29,8 +29,10 @@ DEFAULT_ACCOUNT_APPID = "GM3LOOMY"
 DEFAULT_ACCESS_KEY_ID = "2thryby66wxi53sk"
 DEFAULT_ACCESS_KEY_SECRET = "zsak6eadrbawz683wf5r3m2snrwj868r"
 
-#: Sent as the ``loomy-version`` header; the gateway only checks it is present.
-DEFAULT_LOOMY_VERSION = "0.9.39"
+#: Sent as the ``loomy-version`` header.  Aligned with the latest desktop
+#: client (2.0.2, 2026-12-11) — the gateway only checks it is present, but
+#: keeping it current avoids looking like a stale build.
+DEFAULT_LOOMY_VERSION = "2.0.2"
 
 #: Passphrase used by the client to obfuscate ``resources/.env.prod``
 #: (hard-coded in ``electron/utils/env-file-crypto.js`` of the client).
@@ -48,7 +50,8 @@ SESSION_EXPIRE_SECONDS = 14 * 24 * 3600
 DEVICE_ID = "web"
 WEB_MODEL_ID = "Web"
 CLIENT_VERSION = "1.0.0"
-CLIENT_UA = "Loomy|Desktop|Electron|macOS"
+#: The 2.0.2 client picks the platform suffix at runtime; we run on Windows.
+CLIENT_UA = "Loomy|Desktop|Electron|Windows"
 
 #: Prefix of the promotions device id the client derives from the machine
 #: fingerprint (``loomy-campus-fp-<sha256(machineId)>``).  It is sent only with
@@ -94,34 +97,41 @@ VIDEO_MODEL_IDS = ("seedance-2-0", "seedance-2-0-fast", "seedance-2-5")
 
 # ---------------------------------------------------------------- models
 
-#: Fallback catalogue, used when the upstream /models call fails.
-#: ``multiplier`` is the points-per-request cost factor reported by the client.
+#: Fallback catalogue, used when the upstream /models call fails.  Aligned with
+#: the live 2.0.2 catalogue (2026-12-24): the upstream removed MiniMax-M3 /
+#: Kimi-k2.6 / qwen-3.8-max / mimo-v2.5 / spark-x and added Hy4-Flash and
+#: deepseek-v4.1-flash-1214.  Video ids are filtered out of the advertised
+#: list (see ``VIDEO_MODEL_IDS``).  The live catalogue no longer ships the
+#: ``(xN.N)`` multiplier suffix, so ``multiplier`` is omitted here too.
 FALLBACK_MODELS = (
-    {"id": "spark-x", "name": "Spark X2.5 (x0.1)", "multiplier": 0.1,
-     "context_length": 1048576, "modalities": ["text"]},
-    {"id": "GLM-5.3-Flash", "name": "GLM 5.3 Flash (x0.8)", "multiplier": 0.8,
-     "context_length": 1048576, "modalities": ["text", "image", "video"]},
-    {"id": "qwen3.8-flash", "name": "qwen 3.8 flash (x0.8)", "multiplier": 0.8,
-     "context_length": 1000000, "modalities": ["text", "image", "video"]},
-    {"id": "deepseek-v4-flash-0731", "name": "DeepSeek V4 Flash 0731 (x3.0)",
-     "multiplier": 3.0, "context_length": 1048576, "modalities": ["text"]},
-    {"id": "mimo-v2.5", "name": "MiMo V2.5 (x3.3)", "multiplier": 3.3,
-     "context_length": 1048576, "modalities": ["text", "image", "audio", "video"]},
-    {"id": "MiniMax-M3", "name": "MiniMax M3 (x4.0)", "multiplier": 4.0,
-     "context_length": 1048576, "modalities": ["text", "image", "video"]},
-    {"id": "Kimi-k2.6", "name": "Kimi k2.6 (x6.5)", "multiplier": 6.5,
-     "context_length": 262144, "modalities": ["text", "image", "video"]},
-    {"id": "qwen-3.8-max", "name": "Qwen 3.8 Max (x12.0)", "multiplier": 12.0,
-     "context_length": 1000000, "modalities": ["text"]},
+    {"id": "GLM-5.3-Flash", "name": "GLM 5.3 Flash",
+     "context_length": 1048576, "max_output_tokens": 131072,
+     "modalities": ["text", "image", "video"]},
     {"id": "Hy-Image-3.5-preview", "name": "Hy image 3.5 preview",
-     "multiplier": 0.0, "context_length": 100000, "modalities": ["text", "image"]},
+     "context_length": 100000, "modalities": ["text", "image"]},
+    {"id": "Hy4-Flash", "name": "Hy4 Flash",
+     "context_length": 1000000, "max_output_tokens": 64000,
+     "modalities": ["text", "image"]},
+    {"id": "auto", "name": "自动",
+     "context_length": 1048576, "max_output_tokens": 393216,
+     "modalities": ["text", "image"]},
+    {"id": "deepseek-v4.1-flash-1214", "name": "DeepSeek V4.1 Flash 1214",
+     "context_length": 1000000, "max_output_tokens": 393216,
+     "modalities": ["text", "image"]},
     {"id": "doubao-seedream-5-lite", "name": "Doubao seedream 5 lite",
-     "multiplier": 0.0, "context_length": 128000, "modalities": ["text", "image"]},
-    {"id": "qwen-image-3.0-pro", "name": "qwen image 3.0 pro",
-     "multiplier": 0.0, "context_length": 0, "modalities": ["text", "image"]},
+     "context_length": 128000, "max_output_tokens": 131072,
+     "modalities": ["text", "image"]},
+    {"id": "doubao-seedream-5.5", "name": "doubao-seedream-5.5",
+     "context_length": 0, "modalities": ["text", "image"]},
+    {"id": "qwen3.8-flash", "name": "Qwen 3.8 Flash",
+     "context_length": 1000000, "max_output_tokens": 131072,
+     "modalities": ["text", "image", "video"]},
+    {"id": "spark-x2.6", "name": "Spark X2.6",
+     "context_length": 1048576, "max_output_tokens": 131072,
+     "modalities": ["text"]},
 )
 
-DEFAULT_MODEL = "deepseek-v4-flash-0731"
+DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
 
 #: Minimum AES-GCM tag / iv / salt sizes from the client's crypto module.
 SALT_LEN, IV_LEN, TAG_LEN, KEY_LEN = 16, 12, 16, 32

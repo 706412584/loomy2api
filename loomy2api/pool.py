@@ -85,6 +85,10 @@ class AccountPool:
         #: wake-up instead of blocking a request thread on a pool-wide probe.
         self._probe_requested = threading.Event()
         self._probe_thread: Optional[threading.Thread] = None
+        #: Team identity (personal / team) probe state.
+        self._last_team_probe = 0.0
+        self._team_probe_requested = threading.Event()
+        self._team_thread: Optional[threading.Thread] = None
         self._password_thread: Optional[threading.Thread] = None
         self._heal_thread: Optional[threading.Thread] = None
         #: 冷却自愈探测里触发过后台重登的账号 → 上次触发时间（网络异常时避免每 10s 狂打登录）
@@ -129,6 +133,10 @@ class AccountPool:
                     acc.last_used, acc.last_error = old.last_used, old.last_error
                     acc.cooldown_until = old.cooldown_until
                     acc.cooldown_reason = old.cooldown_reason
+                    if not acc.team_identity and old.team_identity:
+                        acc.team_identity = old.team_identity
+                        acc.team_checked_at = old.team_checked_at
+                        acc.team_balance = old.team_balance
                     if acc.expire_at == 0 and old.expire_at:
                         acc.session, acc.expire_at, acc.userid = (
                             old.session, old.expire_at, old.userid)
@@ -204,8 +212,17 @@ class AccountPool:
         with self._save_lock:
             self._file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._file.with_suffix(self._file.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            # Flush + fsync before the atomic replace: a power loss / crash
+            # during the write otherwise leaves a zero-filled accounts.json
+            # (observed 2026-12-25), and the gateway can no longer start.
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
             os.replace(tmp, self._file)
 
     def flush(self) -> None:
@@ -281,10 +298,17 @@ class AccountPool:
         return acc
 
     def remove_account(self, name: str) -> bool:
+        return self.remove_accounts([name]) > 0
+
+    def remove_accounts(self, names: Sequence[str]) -> int:
+        """Delete several accounts with a single atomic save."""
+        wanted = {str(n) for n in names if str(n or "").strip()}
+        if not wanted:
+            return 0
         with self._lock:
             before = len(self._accounts)
-            self._accounts = [a for a in self._accounts if a.name != name]
-            removed = len(self._accounts) != before
+            self._accounts = [a for a in self._accounts if a.name not in wanted]
+            removed = before - len(self._accounts)
         if removed:
             self.save(force=True)
         return removed
@@ -612,6 +636,14 @@ class AccountPool:
             acc.password_verified_at = int(time.time())
         acc.login_blocked_until = 0.0
         acc.last_error = ""
+        # A fresh session may be the first chance to learn the team context
+        # (e.g. restored accounts whose cached team state is missing).
+        if not acc.team_identity:
+            try:
+                data = self.gateway.user_identity(acc.session, proxy=acc.proxy)
+                self.record_team_identity(acc, data)
+            except Exception as exc:                    # noqa: BLE001
+                acc.team_error = str(exc)[:200]
         self.save()
         self.log(f"账号 {acc.name} 登录成功 userid={acc.userid} "
                  f"session={acc.session[:8]}… 剩余 {(acc.days_left or 0):.1f} 天")
@@ -1460,7 +1492,11 @@ class AccountPool:
             self._heal_thread = threading.Thread(
                 target=self._cooldown_heal_loop, name="cooldown-heal", daemon=True)
             self._heal_thread.start()
-        self.log("账号守护线程已启动（续期 + 额度刷新 + 模型权限探测 + 密码巡检 + 冷却自愈）")
+        if self._team_thread is None or not self._team_thread.is_alive():
+            self._team_thread = threading.Thread(
+                target=self._team_probe_loop, name="team-probe", daemon=True)
+            self._team_thread.start()
+        self.log("账号守护线程已启动（续期 + 额度刷新 + 模型权限探测 + 密码巡检 + 冷却自愈 + 团队身份探测）")
 
     def _audit_passwords_once(self) -> None:
         """Verify every stored password once, repairing the rejected ones.
@@ -1531,6 +1567,88 @@ class AccountPool:
                              f"{'关闭' if raw is not None and float(raw) <= 0 else f'{float(raw) if raw is not None else 60:g} 分钟'}）")
             except Exception as exc:                    # noqa: BLE001
                 self.log(f"刷新模型权限失败：{exc}")
+
+    def _team_probe_loop(self) -> None:
+        """Re-probe team identity (personal vs team) on its own thread."""
+        while not self._stop.is_set():
+            if self._stop.wait(5):
+                break
+            try:
+                if self.maybe_probe_team_identity():
+                    raw = self.cfg.get("team_probe_minutes")
+                    self.log(f"已刷新团队身份（周期 "
+                             f"{'关闭' if raw is not None and float(raw) <= 0 else f'{float(raw) if raw is not None else 60:g} 分钟'}）")
+            except Exception as exc:                    # noqa: BLE001
+                self.log(f"刷新团队身份失败：{exc}")
+
+    def request_team_probe(self) -> None:
+        """Ask the background thread to probe team identity soon."""
+        self._team_probe_requested.set()
+
+    def maybe_probe_team_identity(self, force: bool = False) -> bool:
+        raw = self.cfg.get("team_probe_minutes")
+        minutes = 60.0 if raw is None else float(raw)
+        requested = self._team_probe_requested.is_set()
+        if minutes <= 0 and not requested and not force:
+            return False
+        now = time.time()
+        if not force and not requested and now - self._last_team_probe < minutes * 60:
+            return False
+        self._team_probe_requested.clear()
+        self._last_team_probe = now
+        self.probe_team_identity()
+        return True
+
+    def record_team_identity(self, acc: Account, data: Dict) -> None:
+        """Store the normalized ``/user/identity`` payload on the account."""
+        teams = []
+        for raw in (data or {}).get("teams") or []:
+            if not isinstance(raw, dict):
+                continue
+            team_id = str(raw.get("teamId") or raw.get("team_id") or "")
+            if not team_id:
+                continue
+            teams.append({
+                "teamId": team_id,
+                "name": str(raw.get("name") or ""),
+                "description": str(raw.get("description") or ""),
+                "status": str(raw.get("status") or ""),
+                "role": str(raw.get("role") or ""),
+                "joinedAt": raw.get("joinedAt") or raw.get("joined_at") or "",
+            })
+        current = str((data or {}).get("currentTeamId")
+                      or (data or {}).get("current_team_id") or "")
+        acc.team_identity = {
+            "currentTeamId": current,
+            "isInternal": bool((data or {}).get("isInternal")),
+            "teams": teams,
+        }
+        acc.team_checked_at = int(time.time())
+        acc.team_error = ""
+        if not current:
+            acc.team_balance = {}
+
+    def probe_team_identity(self, accounts: Optional[Sequence[Account]] = None) -> int:
+        """Probe ``/user/identity`` for accounts (background/on-demand)."""
+        targets = [a for a in (accounts or self.accounts)
+                   if a.enabled and not a.banned and a.session and a.session_valid]
+        if not targets:
+            return 0
+
+        def probe(acc: Account) -> bool:
+            try:
+                data = self.gateway.user_identity(acc.session, proxy=acc.proxy)
+            except Exception as exc:                    # noqa: BLE001
+                acc.team_error = str(exc)[:200]
+                return False
+            self.record_team_identity(acc, data)
+            return True
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            ok = sum(1 for done in pool.map(probe, targets) if done)
+        if ok:
+            self.save(force=True)
+        return ok
 
     def _cooldown_heal_loop(self) -> None:
         """Short-cooldown self-healing probe (default: every 10 seconds)."""

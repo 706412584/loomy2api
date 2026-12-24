@@ -58,8 +58,16 @@ class _Harness:
         base = self.upstream.start()
         write_accounts(self.dir / "accounts.json", [
             {"name": "a", "session": "s1",
+             "identity": {"devid": "web-aaaaaaaaaaaaaaaa",
+                          "ua": "Loomy|Desktop|Electron|Windows",
+                          "modelid": "Web", "version": "1.0.0",
+                          "campus_device_id": "loomy-campus-fixed"},
              "expireAt": int(__import__("time").time()) + 14 * 86400},
             {"name": "b", "session": "s2",
+             "identity": {"devid": "web-bbbbbbbbbbbbbbbb",
+                          "ua": "Loomy|Desktop|Electron|Windows",
+                          "modelid": "Web", "version": "1.0.0",
+                          "campus_device_id": "loomy-campus-fixed-b"},
              "expireAt": int(__import__("time").time()) + 14 * 86400},
         ])
         self.cfg = make_config(self.dir, base)
@@ -288,9 +296,24 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertTrue(any(d["delta"].get("type") == "text_delta"
                             and d["delta"].get("text") == "hello" for d in deltas))
 
+    def test_messages_stream_early_flush_reports_errors_inside_sse(self):
+        """A large prompt flushes 200 + ``: ping`` before the upstream answers;
+        an upstream failure must then arrive as SSE error events, not JSON."""
+        self.cfg["stream_early_flush_min_tokens"] = 1
+        self.cfg["upstream_fault_retries"] = 0
+        self.upstream.reject_with = {"fake-model": (504, "upstream hiccup")}
+        status, body, _ = self.post("/v1/messages", {
+            "model": "fake-model", "stream": True, "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200)
+        self.assertTrue(body.startswith(b": ping\n\n"))
+        self.assertIn(b"event: message_start", body)
+        self.assertIn(b"event: error", body)
+        self.assertIn(b"event: message_stop", body)
+
     def test_chat_call_carries_official_attribution_headers(self):
-        """The 0.9.39 client sends ChatId/MsgId/TurnId/InvokeOrigin/purpose on
-        every chat call; the upstream's adjudication layer reads them.  The
+        """The official client sends ChatId/MsgId/TurnId/InvokeOrigin/purpose
+        on every chat call; the upstream's adjudication layer reads them.  The
         gateway must look like the official client on the wire."""
         self.post("/v1/messages", {
             "model": "fake-model", "max_tokens": 8,
@@ -300,7 +323,7 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         h = call["headers"]
         self.assertRegex(h["traceparent"],
                          r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
-        self.assertEqual(h["loomy-version"], "0.9.39")
+        self.assertEqual(h["loomy-version"], "2.0.2")
         self.assertRegex(h["ChatId"],
                          r"^chat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                          r"[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -308,6 +331,8 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.assertEqual(h["TurnId"], h["MsgId"])
         self.assertEqual(h["InvokeOrigin"], "user")
         self.assertEqual(h["X-Loomy-Request-Purpose"], "chat.message")
+        self.assertIn(h["X-Loomy-Device-ID"],
+                      {"web-aaaaaaaaaaaaaaaa", "web-bbbbbbbbbbbbbbbb"})
 
     def test_chat_id_is_stable_per_account(self):
         """ChatId is derived from the account session, so the turns an account
@@ -435,6 +460,8 @@ class GatewayTestCase(_Harness, unittest.TestCase):
             "data": [
                 {"id": "seedance-2-5", "object": "model", "type": "chat",
                  "capabilities": {"output_modalities": ["video"]}},
+                {"id": "future-video-model", "object": "model", "type": "chat",
+                 "capabilities": {"output_modalities": ["video"]}},
                 {"id": "fake-model", "object": "model",
                  "capabilities": {"output_modalities": ["text"]}},
             ],
@@ -442,6 +469,7 @@ class GatewayTestCase(_Harness, unittest.TestCase):
         self.gateway.refresh_models()
         by_id = {m["id"]: m for m in self.gateway.catalogue()}
         self.assertNotIn("seedance-2-5", by_id)
+        self.assertNotIn("future-video-model", by_id)
         self.assertIn("fake-model", by_id)
 
     def test_video_model_prefers_configured_accounts(self):
